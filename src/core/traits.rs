@@ -61,3 +61,25 @@ pub trait Probe {
 	fn create_demuxer(io: Box<dyn Io>) -> Result<Box<dyn Demuxer>>;
 	fn create_muxer(io: Box<dyn Io>) -> Result<Box<dyn Muxer>>;
 }
+
+/// A per-frame processing step applied between the decoder and the encoder.
+///
+/// Most transforms only need `apply` and `name`. A transform that needs to
+/// see the whole stream before it can process any frame (for example
+/// normalization, which needs the global peak) opts into a two-pass run:
+/// it returns `true` from `needs_analysis`, receives every frame through
+/// `analyze`, and is told when the first pass is over via `finish_analysis`.
+pub trait Transform {
+	fn apply(&mut self, frame: Frame) -> Result<Frame>;
+	fn name(&self) -> &'static str;
+
+	fn needs_analysis(&self) -> bool {
+		false
+	}
+
+	fn analyze(&mut self, _frame: &Frame) -> Result<()> {
+		Ok(())
+	}
+
+	fn finish_analysis(&mut self) {}
+}

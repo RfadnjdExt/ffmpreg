@@ -32,6 +32,10 @@ impl Time {
 		Self { ticks, base }
 	}
 
+	pub const fn ticks(&self) -> u64 {
+		self.ticks
+	}
+
 	pub const fn as_seconds(&self) -> f64 {
 		self.ticks as f64 * (self.base.num as f64) / (self.base.den as f64)
 	}

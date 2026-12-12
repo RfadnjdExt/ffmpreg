@@ -44,8 +44,8 @@ ffmpreg -i input.wav -o output.wav --apply gain=2.0 --apply normalize
 ```
 
 To inspect a media file without transcoding, use the `--show` flag. This prints
-frame-level metadata, similar to `ffprobe`, including timing, sample count,
-channel configuration, and sample rate:
+the streams followed by frame-level metadata, similar to `ffprobe`, including
+timing, sample count, channel configuration, and sample rate:
 
 ```bash
 ffmpreg -i input.wav --show
@@ -54,16 +54,29 @@ ffmpreg -i input.wav --show
 Output example:
 
 ```
+Input: input.wav
+Duration: 00:00:03
+Stream 0: audio, pcm_s16le, 44100 Hz, 2 ch
+
 Frame 0: pts=0, samples=1024, channels=2, rate=44100
 Frame 1: pts=1024, samples=1024, channels=2, rate=44100
 ```
 
+Add `--json` to get the same information as a JSON document.
+
 Batch processing is supported using glob patterns. Each file is processed
-independently, enabling parallel execution:
+independently, in parallel (use `-j` to limit the number of workers):
 
 ```bash
 ffmpreg -i "folder/*.wav" -o out/
 ```
+
+Quote the pattern so `ffmpreg` expands it itself. Several inputs, an existing
+directory, or an output path ending in `/` make `-o` a directory.
+
+Output files are written to a temporary file first and renamed when the run
+succeeds, so a failure never leaves a truncated file, and `ffmpreg` refuses to
+overwrite its own input.
 
 ## Library
 
@@ -218,11 +231,23 @@ println!("Frame rate: {}/{}", format.framerate_num, format.framerate_den);
 
 ## CLI Reference
 
-- `-i`: input file or glob pattern.
+- `-i`: input file, URL or glob pattern (several values allowed).
 - `-o`: output file or directory.
-- `--show`: inspection mode, prints frame metadata.
-- `--apply`: add transform to pipeline (multiple allowed).
-- `--codec`: select output codec (default matches input).
+- `--show`: inspection mode, prints stream and frame metadata.
+- `--json`: with `--show`, print JSON.
+- `--apply`: add transform to pipeline (multiple allowed, applied in order).
+- `--codec`: output codec. Only `copy` or the input's own codec is accepted
+  until codec conversion is implemented.
+- `-j`, `--jobs`: files processed in parallel (default: number of CPUs).
+
+Transforms available to `--apply`:
+
+- `gain=<factor>`: multiply amplitude; results are clamped, never wrapped.
+- `normalize[=<peak>]`: scale to a target peak in (0, 1], default 0.95. The
+  CLI measures the peak of the whole stream first, then applies one factor, so
+  dynamics are preserved.
+
+Transforms currently require 16-bit PCM WAV (`pcm_s16le`) input.
 
 ## Sponsoring
 

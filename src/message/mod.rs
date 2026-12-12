@@ -18,3 +18,16 @@ impl From<&'static str> for Message {
 		Message::Other(err)
 	}
 }
+
+impl std::fmt::Display for Message {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Message::Io(err) => write!(f, "io error: {}", err),
+			Message::Other(msg) => write!(f, "{}", msg),
+			Message::Container(msg) => write!(f, "container error: {}", msg),
+			Message::Codec(msg) => write!(f, "codec error: {}", msg),
+		}
+	}
+}
+
+impl std::error::Error for Message {}

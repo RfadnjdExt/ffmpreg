@@ -1,3 +1,4 @@
+use crate::Message;
 use crate::core::{Demuxer, Hint, Muxer};
 use crate::message::Result;
 use crate::{core::Probe, io::Io};
@@ -28,10 +29,10 @@ impl Probe for Y4mProbe {
 	}
 
 	fn create_demuxer(_io: Box<dyn Io>) -> Result<Box<dyn Demuxer>> {
-		todo!()
+		Err(Message::Container("y4m demuxing is not implemented yet"))
 	}
 
 	fn create_muxer(_io: Box<dyn Io>) -> Result<Box<dyn Muxer>> {
-		todo!()
+		Err(Message::Container("y4m muxing is not implemented yet"))
 	}
 }
