@@ -32,6 +32,71 @@ fn peak(wav: &Path) -> i32 {
 		.unwrap()
 }
 
+struct Wav {
+	tag: u16,
+	channels: u16,
+	rate: u32,
+	bits: u16,
+	data: Vec<u8>,
+}
+
+fn write_wav(path: &Path, wav: &Wav) {
+	let block = wav.channels * wav.bits.div_ceil(8);
+	let mut bytes = Vec::new();
+	bytes.extend_from_slice(b"RIFF");
+	bytes.extend_from_slice(&(36 + wav.data.len() as u32).to_le_bytes());
+	bytes.extend_from_slice(b"WAVEfmt ");
+	bytes.extend_from_slice(&16u32.to_le_bytes());
+	bytes.extend_from_slice(&wav.tag.to_le_bytes());
+	bytes.extend_from_slice(&wav.channels.to_le_bytes());
+	bytes.extend_from_slice(&wav.rate.to_le_bytes());
+	bytes.extend_from_slice(&(wav.rate * u32::from(block)).to_le_bytes());
+	bytes.extend_from_slice(&block.to_le_bytes());
+	bytes.extend_from_slice(&wav.bits.to_le_bytes());
+	bytes.extend_from_slice(b"data");
+	bytes.extend_from_slice(&(wav.data.len() as u32).to_le_bytes());
+	bytes.extend_from_slice(&wav.data);
+	fs::write(path, bytes).unwrap();
+}
+
+fn read_wav(path: &Path) -> Wav {
+	let bytes = fs::read(path).unwrap();
+	assert_eq!(&bytes[0..4], b"RIFF");
+	assert_eq!(&bytes[8..12], b"WAVE");
+	let mut offset = 12;
+	let (mut tag, mut channels, mut rate, mut bits) = (0, 0, 0, 0);
+	while offset + 8 <= bytes.len() {
+		let id = &bytes[offset..offset + 4];
+		let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+		let body = &bytes[offset + 8..offset + 8 + size];
+		if id == b"fmt " {
+			tag = u16::from_le_bytes(body[0..2].try_into().unwrap());
+			channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+			rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+			bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+		} else if id == b"data" {
+			return Wav { tag, channels, rate, bits, data: body.to_vec() };
+		}
+		offset += 8 + size + (size & 1);
+	}
+	panic!("no data chunk in {}", path.display());
+}
+
+fn s16_wav(samples: &[i16]) -> Wav {
+	Wav {
+		tag: 1,
+		channels: 1,
+		rate: 8_000,
+		bits: 16,
+		data: samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
+	}
+}
+
+fn convert(input: &Path, output: &Path, codec: &str) {
+	let result = ffmpreg(&["-i", path(input), "-o", path(output), "--codec", codec]);
+	assert!(result.status.success(), "--codec {codec}: {}", stderr(&result));
+}
+
 #[test]
 fn transcode_copies_wav_byte_for_byte() {
 	let dir = tempfile::tempdir().unwrap();
@@ -126,16 +191,6 @@ fn failure_leaves_no_partial_output() {
 }
 
 #[test]
-fn unsupported_codec_conversion_is_reported() {
-	let dir = tempfile::tempdir().unwrap();
-	let out = dir.path().join("out.wav");
-
-	let result = ffmpreg(&["-i", MONO, "-o", path(&out), "--codec", "pcm_f32le"]);
-	assert!(!result.status.success());
-	assert!(stderr(&result).contains("not supported yet"), "{}", stderr(&result));
-}
-
-#[test]
 fn unsupported_container_is_an_error_not_a_panic() {
 	let dir = tempfile::tempdir().unwrap();
 	let y4m = dir.path().join("in.y4m");
@@ -144,4 +199,185 @@ fn unsupported_container_is_an_error_not_a_panic() {
 	let result = ffmpreg(&["-i", path(&y4m), "--show"]);
 	assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
 	assert!(stderr(&result).contains("not implemented"), "{}", stderr(&result));
+}
+
+#[test]
+fn s16_survives_a_round_trip_through_wider_formats() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("orig.wav");
+	let samples: Vec<i16> = (i16::MIN..=i16::MAX).step_by(11).collect();
+	write_wav(&original, &s16_wav(&samples));
+
+	for (codec, tag, bits) in
+		[("pcm_s24le", 1, 24), ("pcm_s32le", 1, 32), ("pcm_f32le", 3, 32), ("pcm_f64le", 3, 64)]
+	{
+		let wide = dir.path().join(format!("{codec}.wav"));
+		let back = dir.path().join(format!("{codec}_back.wav"));
+		convert(&original, &wide, codec);
+
+		let header = read_wav(&wide);
+		assert_eq!((header.tag, header.bits), (tag, bits), "{codec}");
+		assert_eq!(header.data.len(), samples.len() * usize::from(bits / 8), "{codec}");
+
+		convert(&wide, &back, "pcm_s16le");
+		assert_eq!(fs::read(&original).unwrap(), fs::read(&back).unwrap(), "{codec} round trip");
+	}
+}
+
+#[test]
+fn eight_bit_round_trips_through_sixteen_bit() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("u8.wav");
+	let all: Vec<u8> = (0..=255).collect();
+	write_wav(&original, &Wav { tag: 1, channels: 1, rate: 8_000, bits: 8, data: all.clone() });
+
+	let wide = dir.path().join("s16.wav");
+	let back = dir.path().join("back.wav");
+	convert(&original, &wide, "pcm_s16le");
+	let wide_wav = read_wav(&wide);
+	assert_eq!(wide_wav.bits, 16);
+	assert_eq!(wide_wav.data.len(), 512);
+	// 0x80 is silence in u8 and must stay silence in s16
+	assert_eq!(&wide_wav.data[256..258], &[0, 0]);
+
+	convert(&wide, &back, "pcm_u8");
+	assert_eq!(read_wav(&back).data, all);
+}
+
+#[test]
+fn transforms_work_on_24_bit_audio() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("s24.wav");
+	let out = dir.path().join("out.wav");
+	let values = [1_000_000i32, -2_000_000, 0, 4_000_000];
+	let data = values.iter().flat_map(|v| v.to_le_bytes()[..3].to_vec()).collect();
+	write_wav(&input, &Wav { tag: 1, channels: 1, rate: 8_000, bits: 24, data });
+
+	let result = ffmpreg(&["-i", path(&input), "-o", path(&out), "--apply", "gain=0.5"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!(wav.bits, 24, "codec must stay 24-bit");
+	let got: Vec<i32> =
+		wav.data.chunks_exact(3).map(|c| i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8).collect();
+	assert_eq!(got, vec![500_000, -1_000_000, 0, 2_000_000]);
+}
+
+#[test]
+fn normalize_works_on_float_audio() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("f32.wav");
+	let out = dir.path().join("out.wav");
+	let data = [0.1f32, -0.2, 0.05].iter().flat_map(|v| v.to_le_bytes()).collect();
+	write_wav(&input, &Wav { tag: 3, channels: 1, rate: 8_000, bits: 32, data });
+
+	let result = ffmpreg(&["-i", path(&input), "-o", path(&out), "--apply", "normalize=0.5"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!((wav.tag, wav.bits), (3, 32));
+	let got: Vec<f32> =
+		wav.data.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+	for (value, expected) in got.iter().zip([0.25f32, -0.5, 0.125]) {
+		assert!((value - expected).abs() < 1e-6, "{got:?}");
+	}
+}
+
+#[test]
+fn conversion_and_transform_combine() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	let result =
+		ffmpreg(&["-i", STEREO, "-o", path(&out), "--codec", "pcm_f32le", "--apply", "normalize=0.5"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!((wav.tag, wav.bits, wav.channels, wav.rate), (3, 32, 2, 44_100));
+	let peak = wav
+		.data
+		.chunks_exact(4)
+		.map(|c| f32::from_le_bytes(c.try_into().unwrap()).abs())
+		.fold(0.0f32, f32::max);
+	assert!((peak - 0.5).abs() < 1e-4, "peak was {peak}");
+}
+
+#[test]
+fn g711_converts_and_copies() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("orig.wav");
+	let samples: Vec<i16> = (i16::MIN..=i16::MAX).step_by(97).collect();
+	write_wav(&original, &s16_wav(&samples));
+
+	for (codec, tag) in [("pcm_alaw", 6), ("pcm_mulaw", 7)] {
+		let encoded = dir.path().join(format!("{codec}.wav"));
+		convert(&original, &encoded, codec);
+		let wav = read_wav(&encoded);
+		assert_eq!((wav.tag, wav.bits), (tag, 8), "{codec}");
+		assert_eq!(wav.data.len(), samples.len());
+
+		// decoding gives back something close to the input (G.711 is lossy by design)
+		let decoded = dir.path().join(format!("{codec}_s16.wav"));
+		convert(&encoded, &decoded, "pcm_s16le");
+		let back: Vec<i16> =
+			read_wav(&decoded).data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+		assert_eq!(back.len(), samples.len());
+		for (a, b) in samples.iter().zip(&back) {
+			let allowed = i32::from(*a).abs() / 16 + 300;
+			assert!((i32::from(*a) - i32::from(*b)).abs() <= allowed, "{codec}: {a} -> {b}");
+		}
+	}
+}
+
+#[test]
+fn copy_mode_keeps_g711_bytes_untouched() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("mulaw.wav");
+	let out = dir.path().join("out.wav");
+	// 0x7F ("negative zero") would normalize to 0xFF if the data were decoded and re-encoded
+	let all: Vec<u8> = (0..=255).collect();
+	write_wav(&input, &Wav { tag: 7, channels: 1, rate: 8_000, bits: 8, data: all.clone() });
+
+	for args in [vec![], vec!["--codec", "copy"], vec!["--codec", "pcm_mulaw"]] {
+		let mut command = vec!["-i", path(&input), "-o", path(&out)];
+		command.extend(args.iter());
+		let result = ffmpreg(&command);
+		assert!(result.status.success(), "{args:?}: {}", stderr(&result));
+		assert_eq!(read_wav(&out).data, all, "{args:?}");
+	}
+}
+
+#[test]
+fn show_reports_real_sample_counts_for_every_format() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("orig.wav");
+	let samples = vec![0i16; 3000];
+	write_wav(&original, &s16_wav(&samples));
+
+	for codec in ["pcm_u8", "pcm_s24le", "pcm_f32le", "pcm_alaw"] {
+		let converted = dir.path().join(format!("{codec}.wav"));
+		convert(&original, &converted, codec);
+
+		let result = ffmpreg(&["-i", path(&converted), "--show", "--json"]);
+		assert!(result.status.success(), "{codec}: {}", stderr(&result));
+		let value: serde_json::Value = serde_json::from_str(&stdout(&result)).unwrap();
+		let total: u64 =
+			value["frames"].as_array().unwrap().iter().map(|f| f["samples"].as_u64().unwrap()).sum();
+		assert_eq!(total, 3000, "{codec}");
+	}
+}
+
+#[test]
+fn unknown_codec_name_is_rejected_with_the_list() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	let result = ffmpreg(&["-i", MONO, "-o", path(&out), "--codec", "mp3"]);
+	assert!(!result.status.success());
+	let message = stderr(&result);
+	assert!(
+		message.contains("unsupported codec 'mp3'") && message.contains("pcm_f32le"),
+		"{message}"
+	);
+	assert!(!out.exists());
 }

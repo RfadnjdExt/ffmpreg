@@ -35,7 +35,7 @@ pub struct Args {
 	#[arg(long, value_name = "TRANSFORM")]
 	pub apply: Vec<String>,
 
-	/// Output codec; only `copy` or the input's own codec is supported for now
+	/// Output codec: copy (default), pcm_u8, pcm_s16le, pcm_s24le, pcm_s32le, pcm_f32le, pcm_f64le, pcm_alaw, pcm_mulaw
 	#[arg(long, value_name = "CODEC")]
 	pub codec: Option<String>,
 

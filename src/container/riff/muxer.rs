@@ -146,6 +146,8 @@ fn wav_format_from_codec(codec: &str) -> Result<(u16, u16)> {
 		"pcm_s32" | "pcm_s32le" => Ok((1, 32)),
 		"pcm_f32" | "pcm_f32le" => Ok((3, 32)),
 		"pcm_f64" | "pcm_f64le" => Ok((3, 64)),
+		"pcm_alaw" => Ok((6, 8)),
+		"pcm_mulaw" => Ok((7, 8)),
 		_ => Err("unsupported wav codec".into()),
 	}
 }

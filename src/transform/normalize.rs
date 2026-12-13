@@ -1,4 +1,4 @@
-use super::{peak_s16, s16_audio, scale_s16};
+use super::{full_scale, interleaved_audio, peak, scale};
 use crate::core::{Frame, Transform};
 use crate::message::Result;
 
@@ -12,24 +12,25 @@ use crate::message::Result;
 #[derive(Debug, Clone)]
 pub struct Normalize {
 	target: f32,
-	peak: i32,
+	peak: f64,
 	analyzed: bool,
 }
 
 impl Normalize {
 	pub fn new(target: f32) -> Self {
-		Self { target, peak: 0, analyzed: false }
+		Self { target, peak: 0.0, analyzed: false }
 	}
 }
 
 impl Transform for Normalize {
 	fn apply(&mut self, mut frame: Frame) -> Result<Frame> {
-		let audio = s16_audio(&mut frame)?;
-		let peak = if self.analyzed { self.peak } else { peak_s16(&audio.data) };
-		if peak == 0 {
+		let audio = interleaved_audio(&mut frame)?;
+		let peak = if self.analyzed { self.peak } else { peak(audio) };
+		if peak <= 0.0 || !peak.is_finite() {
 			return Ok(frame);
 		}
-		scale_s16(&mut audio.data, self.target * f32::from(i16::MAX) / peak as f32);
+		let factor = f64::from(self.target) * full_scale(audio.format) / peak;
+		scale(audio, factor);
 		Ok(frame)
 	}
 
@@ -43,8 +44,8 @@ impl Transform for Normalize {
 
 	fn analyze(&mut self, frame: &Frame) -> Result<()> {
 		let mut frame = frame.clone();
-		let audio = s16_audio(&mut frame)?;
-		self.peak = self.peak.max(peak_s16(&audio.data));
+		let audio = interleaved_audio(&mut frame)?;
+		self.peak = self.peak.max(peak(audio));
 		Ok(())
 	}
 

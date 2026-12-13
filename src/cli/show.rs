@@ -1,3 +1,4 @@
+use ffmpreg::codecs::pcm::PcmFormat;
 use ffmpreg::core::{Demuxer, Frame, Resolver, Stream};
 use ffmpreg::io::Input;
 use serde_json::{Value, json};
@@ -93,13 +94,11 @@ fn describe(
 
 	match frame {
 		Frame::Audio(audio) => {
-			// count samples from the raw byte size and the stream's real sample width;
-			// the pass-through decoder always reports 16-bit frames
-			let bytes_per_sample = stream.and_then(|s| bytes_per_sample(&s.parameters.codec.id));
-			let samples = match (channels, bytes_per_sample) {
-				(Some(c), Some(b)) if c > 0 => Some(audio.data.len() / (usize::from(c) * b)),
-				_ => None,
-			};
+			// only the pcm decoder produces frames whose sample count is trustworthy;
+			// the pass-through decoder used for other codecs just mirrors the bytes
+			let known =
+				stream.is_some_and(|s| PcmFormat::from_codec_id(&s.parameters.codec.id).is_some());
+			let samples = known.then_some(audio.nb_samples);
 			let counter = running.entry(stream_index).or_insert(0);
 			let pts = audio.pts.map(|t| t.ticks()).unwrap_or(*counter);
 			*counter += samples.unwrap_or(0) as u64;
@@ -129,17 +128,6 @@ fn describe(
 				height: Some(video.height),
 			}
 		}
-	}
-}
-
-fn bytes_per_sample(codec: &str) -> Option<usize> {
-	match codec {
-		"pcm_u8" | "pcm_alaw" | "pcm_mulaw" => Some(1),
-		"pcm_s16" | "pcm_s16le" => Some(2),
-		"pcm_s24" | "pcm_s24le" => Some(3),
-		"pcm_s32" | "pcm_s32le" | "pcm_f32" | "pcm_f32le" => Some(4),
-		"pcm_s64le" | "pcm_f64" | "pcm_f64le" => Some(8),
-		_ => None,
 	}
 }
 

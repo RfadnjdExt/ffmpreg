@@ -1,7 +1,8 @@
 use super::jobs::{Job, is_url};
 use ffmpreg::Message;
+use ffmpreg::codecs::pcm::PcmFormat;
 use ffmpreg::core::{
-	Context, Demuxer, Frame, Muxer, Resolver, Stream, StreamHashMap, StreamKind, Transform,
+	CodecId, Context, Demuxer, Frame, Muxer, Resolver, Stream, StreamHashMap, StreamKind, Transform,
 };
 use ffmpreg::io::{Input, Output};
 use ffmpreg::transform;
@@ -40,14 +41,18 @@ fn run(input: &str, output: &Path, specs: &[String], codec: Option<&str>) -> Out
 	}
 
 	let mut transforms = specs.iter().map(|s| transform::parse(s)).collect::<Outcome<Vec<_>>>()?;
-	check_streams(&streams, &transforms, codec)?;
+	let out_streams = plan_output(&streams, &transforms, codec)?;
+
+	// without transforms or a codec change there is nothing to decode: copy packets as they are
+	let copy = transforms.is_empty()
+		&& streams.iter().zip(&out_streams).all(|(a, b)| a.parameters.codec == b.parameters.codec);
 
 	let resolver = Resolver::new();
 
 	// first pass: transforms such as normalize must see the whole stream before
 	// they can process any frame
 	if transforms.iter().any(|t| t.needs_analysis()) {
-		let mut contexts = contexts(&resolver, &streams)?;
+		let mut contexts = contexts(&resolver, &streams, &out_streams)?;
 		decode_all(&mut demuxer, &mut contexts, |_, frame| {
 			let mut frame = frame;
 			for t in transforms.iter_mut() {
@@ -64,11 +69,18 @@ fn run(input: &str, output: &Path, specs: &[String], codec: Option<&str>) -> Out
 
 	let mut muxer = Output::create(output).map_err(msg)?;
 	muxer.set_metadata(demuxer.metadata().clone()).map_err(msg)?;
-	for stream in &streams {
+	for stream in &out_streams {
 		muxer.add(stream).map_err(msg)?;
 	}
 
-	let mut contexts = contexts(&resolver, &streams)?;
+	if copy {
+		while let Some(packet) = demuxer.read().map_err(msg)? {
+			muxer.write(packet).map_err(msg)?;
+		}
+		return muxer.finish().map_err(msg);
+	}
+
+	let mut contexts = contexts(&resolver, &streams, &out_streams)?;
 	decode_all(&mut demuxer, &mut contexts, |ctx, frame| {
 		let frame = apply_all(&mut transforms, frame)?;
 		let encoded = ctx.encoder.encode(&mut ctx.state_encode, frame).map_err(msg)?;
@@ -88,17 +100,22 @@ fn run(input: &str, output: &Path, specs: &[String], codec: Option<&str>) -> Out
 	muxer.finish().map_err(msg)
 }
 
-fn contexts(resolver: &Resolver, streams: &[Stream]) -> Outcome<StreamHashMap> {
+/// Builds a decoder from each input stream and an encoder from the matching
+/// output stream, which may carry a different codec.
+fn contexts(resolver: &Resolver, inputs: &[Stream], outputs: &[Stream]) -> Outcome<StreamHashMap> {
 	let mut map = StreamHashMap::default();
-	for stream in streams {
-		let codec = &stream.parameters.codec.id;
-		let decoder = resolver.decoder_for(stream).ok_or(format!("no decoder for codec '{codec}'"))?;
-		let encoder = resolver.encoder_for(stream).ok_or(format!("no encoder for codec '{codec}'"))?;
-		let state_decode = decoder.create_state(&stream.parameters);
-		let state_encode = encoder.create_state(&stream.parameters);
+	for (input, output) in inputs.iter().zip(outputs) {
+		let decoder = resolver
+			.decoder_for(input)
+			.ok_or(format!("no decoder for codec '{}'", input.parameters.codec.id))?;
+		let encoder = resolver
+			.encoder_for(output)
+			.ok_or(format!("no encoder for codec '{}'", output.parameters.codec.id))?;
+		let state_decode = decoder.create_state(&input.parameters);
+		let state_encode = encoder.create_state(&output.parameters);
 		map.insert(
-			stream.id,
-			Context { stream_id: stream.id, decoder, encoder, state_decode, state_encode },
+			input.id,
+			Context { stream_id: input.id, decoder, encoder, state_decode, state_encode },
 		);
 	}
 	Ok(map)
@@ -136,38 +153,67 @@ fn apply_all(transforms: &mut [Box<dyn Transform>], mut frame: Frame) -> Outcome
 	Ok(frame)
 }
 
-fn check_streams(
+fn codec_list() -> String {
+	PcmFormat::ALL.iter().map(|f| f.codec_id()).collect::<Vec<_>>().join(", ")
+}
+
+/// Validates `--codec` and `--apply` against the input and returns the streams
+/// to write: copies of the inputs, with the codec replaced where it converts.
+fn plan_output(
 	streams: &[Stream],
 	transforms: &[Box<dyn Transform>],
 	codec: Option<&str>,
-) -> Outcome<()> {
+) -> Outcome<Vec<Stream>> {
+	let target = match codec {
+		None | Some("copy") => None,
+		Some(name) => Some(
+			PcmFormat::from_codec_id(name)
+				.ok_or_else(|| format!("unsupported codec '{name}' (available: copy, {})", codec_list()))?,
+		),
+	};
+
+	let mut outputs = Vec::with_capacity(streams.len());
 	for stream in streams {
 		let source = stream.parameters.codec.id.as_str();
+		let source_pcm = PcmFormat::from_codec_id(source);
+		let mut output = stream.clone();
 
-		if let Some(requested) = codec
-			&& requested != "copy"
-			&& requested != source
-		{
-			return Err(format!(
-				"cannot convert '{source}' to '{requested}': codec conversion is not supported yet, \
-				 use --codec copy or omit --codec"
-			));
-		}
-
-		if let Some(first) = transforms.first() {
-			// the pass-through decoder labels every audio frame as 16-bit, so transforms
-			// are only safe on data that really is 16-bit PCM
-			if stream.kind != StreamKind::Audio || source != "pcm_s16le" {
+		if let Some(target) = target {
+			if stream.kind != StreamKind::Audio {
 				return Err(format!(
-					"transform '{}' needs 16-bit PCM audio (pcm_s16le), but stream {} is {:?} '{source}'",
-					first.name(),
+					"--codec {} only applies to audio, but stream {} is {:?}",
+					target.codec_id(),
 					stream.id.0,
 					stream.kind
 				));
 			}
+			if source_pcm.is_none() {
+				return Err(format!(
+					"cannot convert stream {} from '{source}': only {} can be decoded",
+					stream.id.0,
+					codec_list()
+				));
+			}
+			if source_pcm != Some(target) {
+				output.parameters.codec = CodecId::new(target.codec_id());
+			}
 		}
+
+		if let Some(first) = transforms.first()
+			&& (stream.kind != StreamKind::Audio || source_pcm.is_none())
+		{
+			return Err(format!(
+				"transform '{}' needs PCM audio ({}), but stream {} is {:?} '{source}'",
+				first.name(),
+				codec_list(),
+				stream.id.0,
+				stream.kind
+			));
+		}
+
+		outputs.push(output);
 	}
-	Ok(())
+	Ok(outputs)
 }
 
 fn temp_path(output: &Path) -> PathBuf {

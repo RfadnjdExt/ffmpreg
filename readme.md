@@ -43,6 +43,18 @@ adjustment or normalization:
 ffmpreg -i input.wav -o output.wav --apply gain=2.0 --apply normalize
 ```
 
+Use `--codec` to convert the sample format. Widening (for example 16-bit to
+24-bit or float) is lossless, narrowing rounds to the nearest value and clips
+instead of wrapping:
+
+```bash
+ffmpreg -i input.wav -o output.wav --codec pcm_f32le
+ffmpreg -i input.wav -o output.wav --codec pcm_s24le --apply normalize=0.9
+```
+
+Without `--apply` and with no codec change, packets are copied as they are
+(no decoding), so the audio data is never touched.
+
 To inspect a media file without transcoding, use the `--show` flag. This prints
 the streams followed by frame-level metadata, similar to `ffprobe`, including
 timing, sample count, channel configuration, and sample rate:
@@ -205,8 +217,12 @@ ffmpreg -i input.wav -o output.wav --apply gain=1.5 --apply normalize=0.9
 
 Codecs:
 
-- **PCM**: uncompressed 16-bit audio, multi-channel support.
-- **ADPCM**: adaptive differential audio compression.
+- **PCM**: `pcm_u8`, `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`,
+  `pcm_f64le`. Decoded frames use 16-bit, 32-bit, f32 or f64 samples
+  (8-bit widens to 16-bit and 24-bit to 32-bit, both without loss).
+- **G.711**: `pcm_alaw` and `pcm_mulaw`, decoded to 16-bit and encoded to the
+  nearest code.
+- **ADPCM**: adaptive differential audio compression (not implemented yet).
 - **Raw video**: passes through YUV frame data unchanged.
 
 Video processing follows the same pipeline as audio:
@@ -236,18 +252,19 @@ println!("Frame rate: {}/{}", format.framerate_num, format.framerate_den);
 - `--show`: inspection mode, prints stream and frame metadata.
 - `--json`: with `--show`, print JSON.
 - `--apply`: add transform to pipeline (multiple allowed, applied in order).
-- `--codec`: output codec. Only `copy` or the input's own codec is accepted
-  until codec conversion is implemented.
+- `--codec`: output codec: `copy` (default), `pcm_u8`, `pcm_s16le`, `pcm_s24le`,
+  `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, `pcm_alaw` or `pcm_mulaw`.
 - `-j`, `--jobs`: files processed in parallel (default: number of CPUs).
 
 Transforms available to `--apply`:
 
-- `gain=<factor>`: multiply amplitude; results are clamped, never wrapped.
+- `gain=<factor>`: multiply amplitude; integer results are clamped, never
+  wrapped, and float samples keep their headroom.
 - `normalize[=<peak>]`: scale to a target peak in (0, 1], default 0.95. The
   CLI measures the peak of the whole stream first, then applies one factor, so
   dynamics are preserved.
 
-Transforms currently require 16-bit PCM WAV (`pcm_s16le`) input.
+Transforms work on every PCM format above and keep the stream's codec.
 
 ## Sponsoring
 

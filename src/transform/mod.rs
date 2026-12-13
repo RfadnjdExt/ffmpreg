@@ -45,29 +45,85 @@ pub fn parse(spec: &str) -> std::result::Result<Box<dyn Transform>, String> {
 	}
 }
 
-/// Returns the audio payload when the frame is interleaved signed 16-bit.
-fn s16_audio(frame: &mut Frame) -> Result<&mut AudioFrame> {
+/// Returns the audio payload of an interleaved frame (any supported sample format).
+fn interleaved_audio(frame: &mut Frame) -> Result<&mut AudioFrame> {
 	match frame {
-		Frame::Audio(audio)
-			if audio.format == SampleFormat::S16 && audio.layout == SampleLayout::Interleaved =>
-		{
-			Ok(audio)
-		}
-		Frame::Audio(_) => Err(Message::Codec("transform requires interleaved 16-bit samples")),
+		Frame::Audio(audio) if audio.layout == SampleLayout::Interleaved => Ok(audio),
+		Frame::Audio(_) => Err(Message::Codec("transform requires interleaved audio")),
 		Frame::Video(_) => Err(Message::Codec("transform only supports audio frames")),
 	}
 }
 
-fn scale_s16(data: &mut [u8], factor: f32) {
-	for chunk in data.chunks_exact_mut(2) {
-		let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * factor;
-		let scaled = sample.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-		chunk.copy_from_slice(&scaled.to_le_bytes());
+/// The largest value a sample of this format can hold, as the reference for
+/// "full scale": integers use their positive maximum and floats use 1.0.
+fn full_scale(format: SampleFormat) -> f64 {
+	match format {
+		SampleFormat::S16 => f64::from(i16::MAX),
+		SampleFormat::S32 => f64::from(i32::MAX),
+		SampleFormat::F32 | SampleFormat::F64 => 1.0,
 	}
 }
 
-fn peak_s16(data: &[u8]) -> i32 {
-	data.chunks_exact(2).map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs()).max().unwrap_or(0)
+/// Multiplies every sample by `factor`. Integer results round and clamp;
+/// float samples are left unclamped so headroom survives until encoding.
+fn scale(audio: &mut AudioFrame, factor: f64) {
+	match audio.format {
+		SampleFormat::S16 => {
+			for chunk in audio.data.chunks_exact_mut(2) {
+				let value = f64::from(i16::from_le_bytes([chunk[0], chunk[1]])) * factor;
+				let scaled = value.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+				chunk.copy_from_slice(&scaled.to_le_bytes());
+			}
+		}
+		SampleFormat::S32 => {
+			for chunk in audio.data.chunks_exact_mut(4) {
+				let value =
+					f64::from(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])) * factor;
+				let scaled = value.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+				chunk.copy_from_slice(&scaled.to_le_bytes());
+			}
+		}
+		SampleFormat::F32 => {
+			for chunk in audio.data.chunks_exact_mut(4) {
+				let value = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+				chunk.copy_from_slice(&((value * factor) as f32).to_le_bytes());
+			}
+		}
+		SampleFormat::F64 => {
+			for chunk in audio.data.chunks_exact_mut(8) {
+				let value = f64::from_le_bytes([
+					chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+				]);
+				chunk.copy_from_slice(&(value * factor).to_le_bytes());
+			}
+		}
+	}
+}
+
+/// Largest absolute sample value in the frame's own units (NaN is ignored).
+fn peak(audio: &AudioFrame) -> f64 {
+	match audio.format {
+		SampleFormat::S16 => audio
+			.data
+			.chunks_exact(2)
+			.map(|c| f64::from(i16::from_le_bytes([c[0], c[1]])).abs())
+			.fold(0.0, f64::max),
+		SampleFormat::S32 => audio
+			.data
+			.chunks_exact(4)
+			.map(|c| f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])).abs())
+			.fold(0.0, f64::max),
+		SampleFormat::F32 => audio
+			.data
+			.chunks_exact(4)
+			.map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).abs())
+			.fold(0.0, f64::max),
+		SampleFormat::F64 => audio
+			.data
+			.chunks_exact(8)
+			.map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]).abs())
+			.fold(0.0, f64::max),
+	}
 }
 
 #[cfg(test)]
@@ -86,9 +142,29 @@ mod tests {
 		))
 	}
 
+	fn float_frame(samples: &[f32]) -> Frame {
+		let data = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+		Frame::Audio(AudioFrame::new(
+			data,
+			44_100,
+			Channels::Mono,
+			SampleFormat::F32,
+			SampleLayout::Interleaved,
+		))
+	}
+
 	fn samples(frame: &Frame) -> Vec<i16> {
 		match frame {
 			Frame::Audio(a) => a.data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect(),
+			Frame::Video(_) => panic!("expected audio"),
+		}
+	}
+
+	fn floats(frame: &Frame) -> Vec<f32> {
+		match frame {
+			Frame::Audio(a) => {
+				a.data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+			}
 			Frame::Video(_) => panic!("expected audio"),
 		}
 	}
@@ -101,11 +177,43 @@ mod tests {
 	}
 
 	#[test]
+	fn gain_on_float_keeps_headroom() {
+		let mut gain = Gain::new(4.0);
+		let out = gain.apply(float_frame(&[0.5, -0.25])).unwrap();
+		assert_eq!(floats(&out), vec![2.0, -1.0]);
+	}
+
+	#[test]
+	fn gain_on_s32_clamps_at_full_scale() {
+		let data: Vec<u8> =
+			[1_000_000_000i32, -1_000_000_000].iter().flat_map(|s| s.to_le_bytes()).collect();
+		let frame = Frame::Audio(AudioFrame::new(
+			data,
+			48_000,
+			Channels::Mono,
+			SampleFormat::S32,
+			SampleLayout::Interleaved,
+		));
+		let out = Gain::new(4.0).apply(frame).unwrap();
+		let Frame::Audio(audio) = out else { panic!("expected audio") };
+		let values: Vec<i32> =
+			audio.data.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+		assert_eq!(values, vec![i32::MAX, i32::MIN]);
+	}
+
+	#[test]
 	fn normalize_without_analysis_uses_frame_peak() {
 		let mut normalize = Normalize::new(0.5);
 		let out = normalize.apply(frame(&[1000, -2000])).unwrap();
 		let peak = samples(&out).iter().map(|s| i32::from(*s).abs()).max().unwrap();
 		assert!((peak - 16_384).abs() <= 1, "peak was {peak}");
+	}
+
+	#[test]
+	fn normalize_float_targets_unit_peak() {
+		let mut normalize = Normalize::new(0.5);
+		let out = normalize.apply(float_frame(&[0.1, -0.2])).unwrap();
+		assert_eq!(floats(&out), vec![0.25, -0.5]);
 	}
 
 	#[test]
