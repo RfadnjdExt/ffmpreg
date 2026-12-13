@@ -24,7 +24,7 @@ pub struct Args {
 	pub output: Option<PathBuf>,
 
 	/// Print stream info and per-frame metadata instead of transcoding
-	#[arg(long, conflicts_with_all = ["apply", "codec"])]
+	#[arg(long, conflicts_with_all = ["apply", "codec", "rate", "channels"])]
 	pub show: bool,
 
 	/// With --show, print machine-readable JSON
@@ -38,6 +38,14 @@ pub struct Args {
 	/// Output codec: copy (default), pcm_u8, pcm_s16le, pcm_s24le, pcm_s32le, pcm_f32le, pcm_f64le, pcm_alaw, pcm_mulaw
 	#[arg(long, value_name = "CODEC")]
 	pub codec: Option<String>,
+
+	/// Convert to this sample rate in Hz (windowed-sinc polyphase resampler)
+	#[arg(long, value_name = "HZ", conflicts_with = "show")]
+	pub rate: Option<u32>,
+
+	/// Convert to this many channels (to or from mono)
+	#[arg(long, value_name = "N", conflicts_with = "show")]
+	pub channels: Option<u8>,
 
 	/// Number of files to process in parallel (default: number of CPUs)
 	#[arg(short, long, value_name = "N", value_parser = clap::value_parser!(usize))]

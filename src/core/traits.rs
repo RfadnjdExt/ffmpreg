@@ -82,4 +82,10 @@ pub trait Transform {
 	}
 
 	fn finish_analysis(&mut self) {}
+
+	/// Frames a stateful transform still holds when the stream ends (for
+	/// example the tail of a resampler). Called once, after the last `apply`.
+	fn flush(&mut self) -> Result<Vec<Frame>> {
+		Ok(Vec::new())
+	}
 }

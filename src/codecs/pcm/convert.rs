@@ -1,7 +1,7 @@
 use super::format::PcmFormat;
 use super::g711;
 use crate::Message;
-use crate::core::SampleFormat;
+use crate::core::{AudioFrame, SampleFormat};
 use crate::message::Result;
 
 const S16_SCALE: f64 = 32_768.0;
@@ -41,7 +41,7 @@ pub fn from_frame_bytes(source: SampleFormat, target: PcmFormat, data: &[u8]) ->
 		return Ok(data[..data.len() / width * width].to_vec());
 	}
 
-	let samples = normalized(source, data);
+	let samples = AudioFrame::decode_samples(source, data);
 	let mut out = Vec::with_capacity(samples.len() * target.bytes_per_sample());
 	for value in samples {
 		match target {
@@ -66,29 +66,6 @@ pub fn from_frame_bytes(source: SampleFormat, target: PcmFormat, data: &[u8]) ->
 
 fn to_i16(value: f64) -> i16 {
 	(value * S16_SCALE).round().clamp(-S16_SCALE, S16_SCALE - 1.0) as i16
-}
-
-/// Reads samples as f64 scaled so that full scale is 1.0. Exact for every
-/// supported source format, since f64 holds 32-bit integers without loss.
-fn normalized(format: SampleFormat, data: &[u8]) -> Vec<f64> {
-	match format {
-		SampleFormat::S16 => data
-			.chunks_exact(2)
-			.map(|c| f64::from(i16::from_le_bytes([c[0], c[1]])) / S16_SCALE)
-			.collect(),
-		SampleFormat::S32 => data
-			.chunks_exact(4)
-			.map(|c| f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])) / S32_SCALE)
-			.collect(),
-		SampleFormat::F32 => data
-			.chunks_exact(4)
-			.map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
-			.collect(),
-		SampleFormat::F64 => data
-			.chunks_exact(8)
-			.map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-			.collect(),
-	}
 }
 
 pub fn require_interleaved(layout: crate::core::SampleLayout) -> Result<()> {

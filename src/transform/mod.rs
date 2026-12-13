@@ -1,8 +1,14 @@
+mod chain;
 mod gain;
 mod normalize;
+mod remix;
+mod resample;
 
+pub use chain::Chain;
 pub use gain::Gain;
 pub use normalize::Normalize;
+pub use remix::Remix;
+pub use resample::Resample;
 
 use crate::Message;
 use crate::core::{AudioFrame, Frame, SampleFormat, SampleLayout, Transform};
@@ -249,5 +255,119 @@ mod tests {
 		assert!(parse("normalize=0").is_err());
 		assert!(parse("normalize=1.5").is_err());
 		assert!(parse("echo=1").is_err());
+	}
+
+	fn f64_frame(samples: &[f64], channels: Channels, rate: u32) -> Frame {
+		Frame::Audio(AudioFrame::from_f64(samples, rate, channels))
+	}
+
+	fn all_samples(frames: &[Frame]) -> Vec<f64> {
+		frames
+			.iter()
+			.flat_map(|f| match f {
+				Frame::Audio(a) => a.samples_f64(),
+				Frame::Video(_) => panic!("expected audio"),
+			})
+			.collect()
+	}
+
+	#[test]
+	fn remix_averages_to_mono_and_duplicates_from_mono() {
+		let stereo = f64_frame(&[0.2, 0.6, -0.4, 0.0], Channels::Stereo, 8_000);
+		let mono = Remix::new(1).apply(stereo).unwrap();
+		let Frame::Audio(mono_audio) = &mono else { panic!("expected audio") };
+		assert_eq!(mono_audio.channels, Channels::Mono);
+		let values = all_samples(std::slice::from_ref(&mono));
+		assert!((values[0] - 0.4).abs() < 1e-12 && (values[1] + 0.2).abs() < 1e-12, "{values:?}");
+
+		let stereo = Remix::new(2).apply(mono).unwrap();
+		let Frame::Audio(stereo_audio) = &stereo else { panic!("expected audio") };
+		assert_eq!(stereo_audio.channels, Channels::Stereo);
+		assert_eq!(stereo_audio.nb_samples, 2);
+		let values = all_samples(std::slice::from_ref(&stereo));
+		assert!((values[0] - values[1]).abs() < 1e-12 && (values[2] - values[3]).abs() < 1e-12);
+	}
+
+	#[test]
+	fn remix_rejects_unsupported_layouts() {
+		let frame = f64_frame(&[0.0; 12], Channels::Surround51, 8_000);
+		assert!(Remix::new(2).apply(frame).is_err());
+		assert!(Remix::supports(2, 1) && Remix::supports(1, 6) && Remix::supports(2, 2));
+		assert!(!Remix::supports(2, 6) && !Remix::supports(6, 2));
+	}
+
+	#[test]
+	fn resample_tags_frames_with_the_new_rate_and_pts() {
+		let mut resample = Resample::new(8_000, 16_000, 1).unwrap();
+		let input: Vec<f64> = vec![0.25; 4_000];
+		let first = resample.apply(f64_frame(&input, Channels::Mono, 8_000)).unwrap();
+		let Frame::Audio(audio) = &first else { panic!("expected audio") };
+		assert_eq!(audio.sample_rate, 16_000);
+		assert_eq!(audio.pts.unwrap().ticks(), 0);
+		let produced = audio.nb_samples as u64;
+		assert!(produced > 0);
+
+		let second = resample.apply(f64_frame(&input, Channels::Mono, 8_000)).unwrap();
+		let Frame::Audio(audio) = &second else { panic!("expected audio") };
+		assert_eq!(audio.pts.unwrap().ticks(), produced);
+	}
+
+	#[test]
+	fn resample_rejects_mismatched_frames() {
+		let mut resample = Resample::new(8_000, 16_000, 1).unwrap();
+		assert!(resample.apply(f64_frame(&[0.0; 8], Channels::Mono, 44_100)).is_err());
+		assert!(resample.apply(f64_frame(&[0.0; 8], Channels::Stereo, 8_000)).is_err());
+	}
+
+	#[test]
+	fn chain_sends_the_resampler_tail_through_later_stages() {
+		// a constant 0.1 signal, upsampled 2x and then amplified 2x:
+		// every output sample, including the flushed tail, must be 0.2 away from the edges
+		let mut chain = Chain::new(vec![
+			Box::new(Resample::new(8_000, 16_000, 1).unwrap()),
+			Box::new(Gain::new(2.0)),
+		]);
+		let mut frames = Vec::new();
+		for _ in 0..10 {
+			frames.extend(chain.apply(f64_frame(&[0.1; 1000], Channels::Mono, 8_000)).unwrap());
+		}
+		frames.extend(chain.flush().unwrap());
+
+		let samples = all_samples(&frames);
+		assert_eq!(samples.len(), 20_000);
+		for (i, v) in samples[1500..18_500].iter().enumerate() {
+			assert!((v - 0.2).abs() < 1e-9, "sample {}: {v}", i + 1500);
+		}
+		// the tail was flushed through the gain stage, not left at 0.1-scale
+		assert!(samples[19_000] > 0.15, "{}", samples[19_000]);
+	}
+
+	#[test]
+	fn chain_analysis_pass_gives_an_exact_normalized_peak() {
+		let signal: Vec<f64> = (0..8_000).map(|i| 0.1 * (i as f64 * 0.05).sin()).collect();
+		let build = || {
+			Chain::new(vec![
+				Box::new(Resample::new(8_000, 12_000, 1).unwrap()) as Box<dyn Transform>,
+				Box::new(Normalize::new(0.5)),
+			])
+		};
+		assert!(build().needs_analysis());
+
+		let mut chain = build();
+		for part in signal.chunks(1000) {
+			chain.analyze(f64_frame(part, Channels::Mono, 8_000)).unwrap();
+		}
+		chain.finish_analysis().unwrap();
+
+		let mut frames = Vec::new();
+		for part in signal.chunks(1000) {
+			frames.extend(chain.apply(f64_frame(part, Channels::Mono, 8_000)).unwrap());
+		}
+		frames.extend(chain.flush().unwrap());
+
+		let samples = all_samples(&frames);
+		assert_eq!(samples.len(), 12_000);
+		let peak = samples.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+		assert!((peak - 0.5).abs() < 1e-9, "peak {peak}");
 	}
 }

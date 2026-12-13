@@ -381,3 +381,180 @@ fn unknown_codec_name_is_rejected_with_the_list() {
 	);
 	assert!(!out.exists());
 }
+
+fn sine_wav(freq: f64, rate: u32, seconds: u32, amplitude: f64) -> Wav {
+	let samples: Vec<i16> = (0..rate * seconds)
+		.map(|i| {
+			let t = f64::from(i) / f64::from(rate);
+			(amplitude * (2.0 * std::f64::consts::PI * freq * t).sin()).round() as i16
+		})
+		.collect();
+	Wav { rate, ..s16_wav(&samples) }
+}
+
+fn s16_samples(wav: &Wav) -> Vec<i16> {
+	wav.data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+}
+
+#[test]
+fn rate_changes_header_and_length() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	let result = ffmpreg(&["-i", STEREO, "-o", path(&out), "--rate", "16000"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!((wav.rate, wav.channels, wav.bits), (16_000, 2, 16));
+	// 3 seconds of stereo 16-bit audio
+	assert_eq!(wav.data.len(), 48_000 * 4);
+
+	let shown = ffmpreg(&["-i", path(&out), "--show"]);
+	assert!(stdout(&shown).contains("16000 Hz, 2 ch"), "{}", stdout(&shown));
+}
+
+#[test]
+fn rate_conversion_preserves_a_sine() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("sine.wav");
+	let out = dir.path().join("out.wav");
+	write_wav(&input, &sine_wav(1_000.0, 44_100, 2, 16_000.0));
+
+	let result = ffmpreg(&["-i", path(&input), "-o", path(&out), "--rate", "48000"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!(wav.rate, 48_000);
+	let samples = s16_samples(&wav);
+	assert_eq!(samples.len(), 96_000);
+
+	// compare with the exact 1 kHz sine at the new rate, away from the edges
+	let worst = samples[2_000..samples.len() - 2_000]
+		.iter()
+		.enumerate()
+		.map(|(i, s)| {
+			let t = (i + 2_000) as f64 / 48_000.0;
+			let expected = 16_000.0 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin();
+			(f64::from(*s) - expected).abs()
+		})
+		.fold(0.0, f64::max);
+	assert!(worst <= 3.0, "worst deviation {worst} LSB");
+}
+
+#[test]
+fn channels_mix_to_mono_and_back() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("stereo.wav");
+	let mono = dir.path().join("mono.wav");
+	let stereo_again = dir.path().join("again.wav");
+	let data = [1000i16, 3000, -2000, 0, 5, 6].iter().flat_map(|s| s.to_le_bytes()).collect();
+	write_wav(&input, &Wav { tag: 1, channels: 2, rate: 8_000, bits: 16, data });
+
+	let result = ffmpreg(&["-i", path(&input), "-o", path(&mono), "--channels", "1"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+	let wav = read_wav(&mono);
+	assert_eq!(wav.channels, 1);
+	assert_eq!(s16_samples(&wav), vec![2000, -1000, 6]); // (5 + 6) / 2 = 5.5 rounds away from zero
+
+	let result = ffmpreg(&["-i", path(&mono), "-o", path(&stereo_again), "--channels", "2"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+	let wav = read_wav(&stereo_again);
+	assert_eq!(wav.channels, 2);
+	assert_eq!(s16_samples(&wav), vec![2000, 2000, -1000, -1000, 6, 6]);
+}
+
+#[test]
+fn rate_channels_codec_and_normalize_combine() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	let result = ffmpreg(&[
+		"-i",
+		STEREO,
+		"-o",
+		path(&out),
+		"--rate",
+		"8000",
+		"--channels",
+		"1",
+		"--codec",
+		"pcm_f32le",
+		"--apply",
+		"normalize=0.5",
+	]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!((wav.tag, wav.bits, wav.channels, wav.rate), (3, 32, 1, 8_000));
+	assert_eq!(wav.data.len(), 24_000 * 4);
+	let peak = wav
+		.data
+		.chunks_exact(4)
+		.map(|c| f32::from_le_bytes(c.try_into().unwrap()).abs())
+		.fold(0.0f32, f32::max);
+	assert!((peak - 0.5).abs() < 1e-4, "peak was {peak}");
+}
+
+#[test]
+fn telephony_conversion_to_mulaw_8k_mono() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("phone.wav");
+
+	let result = ffmpreg(&[
+		"-i",
+		STEREO,
+		"-o",
+		path(&out),
+		"--rate",
+		"8000",
+		"--channels",
+		"1",
+		"--codec",
+		"pcm_mulaw",
+	]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	let wav = read_wav(&out);
+	assert_eq!((wav.tag, wav.bits, wav.channels, wav.rate), (7, 8, 1, 8_000));
+	assert_eq!(wav.data.len(), 24_000);
+}
+
+#[test]
+fn unchanged_rate_and_channels_still_copy_byte_for_byte() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	let result = ffmpreg(&["-i", STEREO, "-o", path(&out), "--rate", "44100", "--channels", "2"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+	assert_eq!(fs::read(STEREO).unwrap(), fs::read(&out).unwrap());
+}
+
+#[test]
+fn impossible_rate_and_channel_requests_fail_cleanly() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+
+	for (args, expected) in [
+		(vec!["--rate", "44123"], "too complex"),
+		(vec!["--rate", "0"], "greater than zero"),
+		(vec!["--channels", "0"], "greater than zero"),
+		(vec!["--channels", "6"], "to or from mono"),
+	] {
+		let mut command = vec!["-i", STEREO, "-o", path(&out)];
+		command.extend(args.iter());
+		let result = ffmpreg(&command);
+		assert!(!result.status.success(), "{args:?}");
+		assert!(stderr(&result).contains(expected), "{args:?}: {}", stderr(&result));
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{args:?} left files behind");
+	}
+}
+
+#[test]
+fn show_cannot_be_combined_with_rate_or_channels() {
+	for option in [["--rate", "8000"], ["--channels", "1"]] {
+		let mut command = vec!["-i", STEREO, "--show"];
+		command.extend(option);
+		let result = ffmpreg(&command);
+		assert_eq!(result.status.code(), Some(2), "{option:?}");
+	}
+}

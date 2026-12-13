@@ -52,8 +52,20 @@ ffmpreg -i input.wav -o output.wav --codec pcm_f32le
 ffmpreg -i input.wav -o output.wav --codec pcm_s24le --apply normalize=0.9
 ```
 
-Without `--apply` and with no codec change, packets are copied as they are
-(no decoding), so the audio data is never touched.
+Use `--rate` to change the sample rate and `--channels` to mix down to mono or
+copy mono to several channels:
+
+```bash
+ffmpreg -i input.wav -o output.wav --rate 16000 --channels 1
+ffmpreg -i input.wav -o phone.wav --rate 8000 --channels 1 --codec pcm_mulaw
+```
+
+The resampler is a polyphase windowed-sinc filter (100 dB stopband, flat up to
+95% of the lower Nyquist frequency). Output stays time-aligned with the input.
+
+When nothing needs to change (no `--apply`, and codec, rate and channel count
+stay the same), packets are copied as they are (no decoding), so the audio data
+is never touched.
 
 To inspect a media file without transcoding, use the `--show` flag. This prints
 the streams followed by frame-level metadata, similar to `ffprobe`, including
@@ -254,6 +266,9 @@ println!("Frame rate: {}/{}", format.framerate_num, format.framerate_den);
 - `--apply`: add transform to pipeline (multiple allowed, applied in order).
 - `--codec`: output codec: `copy` (default), `pcm_u8`, `pcm_s16le`, `pcm_s24le`,
   `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, `pcm_alaw` or `pcm_mulaw`.
+- `--rate`: output sample rate in Hz. Ratios between common rates work; ratios
+  that would need an oversized filter (such as 44100 to 44123) are rejected.
+- `--channels`: output channel count; only conversion to or from mono.
 - `-j`, `--jobs`: files processed in parallel (default: number of CPUs).
 
 Transforms available to `--apply`:
@@ -264,7 +279,9 @@ Transforms available to `--apply`:
   CLI measures the peak of the whole stream first, then applies one factor, so
   dynamics are preserved.
 
-Transforms work on every PCM format above and keep the stream's codec.
+Transforms work on every PCM format above and keep the stream's codec. Channel
+and rate conversion run before them, so gain and normalize act on the signal
+that is written.
 
 ## Sponsoring
 

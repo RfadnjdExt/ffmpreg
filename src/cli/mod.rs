@@ -57,6 +57,12 @@ fn transcode_all(jobs: &[jobs::Job], args: &Args) -> bool {
 		.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
 		.clamp(1, jobs.len().max(1));
 
+	let options = pipeline::Options {
+		specs: &args.apply,
+		codec: args.codec.as_deref(),
+		rate: args.rate,
+		channels: args.channels,
+	};
 	let next = AtomicUsize::new(0);
 	let failures = Mutex::new(0usize);
 
@@ -66,7 +72,7 @@ fn transcode_all(jobs: &[jobs::Job], args: &Args) -> bool {
 				loop {
 					let index = next.fetch_add(1, Ordering::Relaxed);
 					let Some(job) = jobs.get(index) else { break };
-					match pipeline::transcode(job, &args.apply, args.codec.as_deref()) {
+					match pipeline::transcode(job, options) {
 						Ok(()) => println!("{} -> {}", job.input, job.output.display()),
 						Err(message) => {
 							eprintln!("ffmpreg: {}: {message}", job.input);
