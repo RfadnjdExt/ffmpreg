@@ -1,4 +1,4 @@
-use ffmpreg::codecs::pcm::PcmFormat;
+use ffmpreg::codecs::audio_codec;
 use ffmpreg::core::{Demuxer, Frame, Resolver, Stream, StreamKind};
 use ffmpreg::io::Input;
 use serde_json::{Value, json};
@@ -94,10 +94,9 @@ fn describe(
 
 	match frame {
 		Frame::Audio(audio) => {
-			// only the pcm decoder produces frames whose sample count is trustworthy;
+			// only the audio decoders produce frames whose sample count is trustworthy;
 			// the pass-through decoder used for other codecs just mirrors the bytes
-			let known =
-				stream.is_some_and(|s| PcmFormat::from_codec_id(&s.parameters.codec.id).is_some());
+			let known = stream.is_some_and(|s| audio_codec(&s.parameters.codec.id).is_some());
 			let samples = known.then_some(audio.nb_samples);
 			let counter = running.entry(stream_index).or_insert(0);
 			let pts = audio.pts.map(|t| t.ticks()).unwrap_or(*counter);

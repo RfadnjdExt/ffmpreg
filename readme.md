@@ -234,7 +234,9 @@ Codecs:
   (8-bit widens to 16-bit and 24-bit to 32-bit, both without loss).
 - **G.711**: `pcm_alaw` and `pcm_mulaw`, decoded to 16-bit and encoded to the
   nearest code.
-- **ADPCM**: adaptive differential audio compression (not implemented yet).
+- **ADPCM**: `adpcm_ima_wav` and `adpcm_ms`, mono or stereo, 4 bits per sample
+  in WAV. Decoded audio is trimmed to the length in the `fact` chunk. Seeking
+  lands on block boundaries.
 - **Raw video**: passes through YUV frame data unchanged.
 
 Video follows the same pipeline as audio. Y4M files can be inspected and
@@ -272,7 +274,8 @@ for stream in demuxer.streams().iter() {
 - `--json`: with `--show`, print JSON.
 - `--apply`: add transform to pipeline (multiple allowed, applied in order).
 - `--codec`: output codec: `copy` (default), `pcm_u8`, `pcm_s16le`, `pcm_s24le`,
-  `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, `pcm_alaw` or `pcm_mulaw`.
+  `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, `pcm_alaw`, `pcm_mulaw`,
+  `adpcm_ima_wav` or `adpcm_ms`.
 - `--rate`: output sample rate in Hz. Ratios between common rates work; ratios
   that would need an oversized filter (such as 44100 to 44123) are rejected.
 - `--channels`: output channel count; only conversion to or from mono.
@@ -286,7 +289,7 @@ Transforms available to `--apply`:
   CLI measures the peak of the whole stream first, then applies one factor, so
   dynamics are preserved.
 
-Transforms work on every PCM format above and keep the stream's codec. Channel
+Transforms work on every PCM and ADPCM format above and keep the stream's codec. Channel
 and rate conversion run before them, so gain and normalize act on the signal
 that is written.
 

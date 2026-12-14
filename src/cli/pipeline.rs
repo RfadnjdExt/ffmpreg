@@ -1,6 +1,7 @@
 use super::jobs::{Job, is_url};
 use ffmpreg::Message;
-use ffmpreg::codecs::pcm::PcmFormat;
+use ffmpreg::codecs::adpcm::AdpcmFormat;
+use ffmpreg::codecs::{audio_codec, audio_codec_ids};
 use ffmpreg::core::{
 	CodecId, Context, Demuxer, Frame, Muxer, Resolver, Stream, StreamHashMap, StreamId, StreamKind,
 	TimeBase, Transform,
@@ -206,7 +207,7 @@ fn decode_all(
 }
 
 fn codec_list() -> String {
-	PcmFormat::ALL.iter().map(|f| f.codec_id()).collect::<Vec<_>>().join(", ")
+	audio_codec_ids().collect::<Vec<_>>().join(", ")
 }
 
 /// Validates the options against the input and returns the streams to write:
@@ -216,7 +217,7 @@ fn plan_output(streams: &[Stream], options: Options) -> Outcome<Vec<Stream>> {
 	let target = match options.codec {
 		None | Some("copy") => None,
 		Some(name) => Some(
-			PcmFormat::from_codec_id(name)
+			audio_codec(name)
 				.ok_or_else(|| format!("unsupported codec '{name}' (available: copy, {})", codec_list()))?,
 		),
 	};
@@ -237,7 +238,7 @@ fn plan_output(streams: &[Stream], options: Options) -> Outcome<Vec<Stream>> {
 	let mut outputs = Vec::with_capacity(streams.len());
 	for stream in streams {
 		let source = stream.parameters.codec.id.as_str();
-		let source_pcm = PcmFormat::from_codec_id(source);
+		let decodable = audio_codec(source);
 		let mut output = stream.clone();
 
 		if (target.is_some() || wants_audio_processing) && stream.kind != StreamKind::Audio {
@@ -246,7 +247,7 @@ fn plan_output(streams: &[Stream], options: Options) -> Outcome<Vec<Stream>> {
 				stream.id.0, stream.kind
 			));
 		}
-		if (target.is_some() || wants_audio_processing) && source_pcm.is_none() {
+		if (target.is_some() || wants_audio_processing) && decodable.is_none() {
 			return Err(format!(
 				"cannot process stream {} from '{source}': only {} can be decoded",
 				stream.id.0,
@@ -255,9 +256,9 @@ fn plan_output(streams: &[Stream], options: Options) -> Outcome<Vec<Stream>> {
 		}
 
 		if let Some(target) = target
-			&& source_pcm != Some(target)
+			&& decodable != Some(target)
 		{
-			output.parameters.codec = CodecId::new(target.codec_id());
+			output.parameters.codec = CodecId::new(target);
 		}
 
 		if let Some(rate) = options.rate {
@@ -273,6 +274,17 @@ fn plan_output(streams: &[Stream], options: Options) -> Outcome<Vec<Stream>> {
 				));
 			}
 			output.parameters.channels = Some(channels);
+		}
+
+		if let Some(format) = AdpcmFormat::from_codec_id(&output.parameters.codec.id) {
+			let channels = output.parameters.channels.unwrap_or(0);
+			if !format.supports_channels(channels) {
+				return Err(format!(
+					"{} holds at most {} channels, not {channels}",
+					format.codec_id(),
+					AdpcmFormat::MAX_CHANNELS
+				));
+			}
 		}
 
 		outputs.push(output);

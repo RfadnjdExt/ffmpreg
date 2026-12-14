@@ -1,3 +1,4 @@
+use crate::codecs::adpcm::{AdpcmDecoder, AdpcmEncoder, AdpcmFormat, BlockLayout};
 use crate::codecs::pcm::{PcmDecoder, PcmEncoder, PcmFormat};
 use crate::codecs::raw;
 use crate::core::{CodecId, Decoder, Demuxer, Encoder, Muxer, Stream, StreamKind};
@@ -27,11 +28,14 @@ impl Resolver {
 		Self
 	}
 
-	/// PCM and G.711 audio get a real decoder. Anything else falls back to the
+	/// PCM, G.711 and ADPCM audio get a real decoder. Anything else falls back to the
 	/// pass-through `raw` codec, whose frames only mirror the packet bytes.
 	pub fn decoder_for(&self, stream: &Stream) -> Option<Box<dyn Decoder>> {
 		if let Some(format) = Self::pcm_format(stream) {
 			return Some(Box::new(PcmDecoder::new(format)));
+		}
+		if let Some(format) = Self::adpcm_format(stream) {
+			return Some(Box::new(AdpcmDecoder::new(format)));
 		}
 		Some(Box::new(raw::decoder::Decoder::new(stream.kind)))
 	}
@@ -42,6 +46,10 @@ impl Resolver {
 		if let Some(format) = Self::pcm_format(stream) {
 			return Some(Box::new(PcmEncoder::new(stream.id, format)));
 		}
+		if let Some(format) = Self::adpcm_format(stream) {
+			let layout = BlockLayout::for_stream(stream, format);
+			return Some(Box::new(AdpcmEncoder::new(stream.id, format, layout)));
+		}
 		Some(Box::new(raw::encoder::Encoder::new(stream.id, stream.kind)))
 	}
 
@@ -50,6 +58,13 @@ impl Resolver {
 			return None;
 		}
 		PcmFormat::from_codec_id(&stream.parameters.codec.id)
+	}
+
+	fn adpcm_format(stream: &Stream) -> Option<AdpcmFormat> {
+		if stream.kind != StreamKind::Audio {
+			return None;
+		}
+		AdpcmFormat::from_codec_id(&stream.parameters.codec.id)
 	}
 
 	pub fn demuxer_for(&self, _hint: &Hint) -> Option<Box<dyn Demuxer>> {

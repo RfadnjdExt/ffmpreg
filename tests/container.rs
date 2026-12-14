@@ -12,3 +12,6 @@ mod y4m_demuxer_test;
 
 #[path = "container/y4m/muxer_test.rs"]
 mod y4m_muxer_test;
+
+#[path = "container/riff/adpcm_test.rs"]
+mod adpcm_test;

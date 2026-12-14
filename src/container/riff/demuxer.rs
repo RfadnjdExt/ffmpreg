@@ -1,4 +1,5 @@
 use crate::Message;
+use crate::codecs::adpcm::{AdpcmFormat, BlockLayout, MS_COEFFICIENTS};
 use crate::core::{CodecId, Demuxer, Metadata, Packet, Stream, StreamId, StreamSet, Time};
 use crate::io::Io;
 use crate::message::Result;
@@ -12,6 +13,18 @@ pub struct RiffDemuxer {
 	remaining: u64,
 	byte_rate: u32,
 	block_align: u16,
+	adpcm: Option<Blocks>,
+}
+
+/// Where reading stands in a block-coded (ADPCM) data chunk.
+struct Blocks {
+	format: AdpcmFormat,
+	channels: u8,
+	samples_per_block: u64,
+	/// Samples per channel in the whole file.
+	total: u64,
+	/// First sample of the next block.
+	next: u64,
 }
 
 impl RiffDemuxer {
@@ -32,6 +45,8 @@ impl RiffDemuxer {
 		let mut codec = None;
 		let mut data_start = None;
 		let mut size = None;
+		let mut declared_samples = None;
+		let mut samples_per_block = 0u16;
 
 		loop {
 			let mut chunk_header = [0u8; 8];
@@ -45,7 +60,8 @@ impl RiffDemuxer {
 			let padded_size = chunk_size + (chunk_size & 1);
 
 			if chunk_id == b"fmt " {
-				if chunk_size < 16 {
+				// every known variant is far smaller; do not allocate what a bad header claims
+				if !(16..=4096).contains(&chunk_size) {
 					return Err(Message::Container("invalid wav fmt chunk"));
 				}
 
@@ -73,6 +89,10 @@ impl RiffDemuxer {
 				}
 				if fmt_byte_rate == 0 {
 					return Err(Message::Container("invalid wav byte rate"));
+				}
+
+				if let Some(format) = AdpcmFormat::from_codec_id(&resolved_codec.id) {
+					samples_per_block = parse_adpcm_extension(format, &fmt)?;
 				}
 
 				channels = Some(fmt_channels);
@@ -103,6 +123,15 @@ impl RiffDemuxer {
 				continue;
 			}
 
+			if chunk_id == b"fact" && chunk_size >= 4 {
+				let mut count = [0u8; 4];
+				read_exact(&mut *io, &mut count)?;
+				declared_samples = Some(u64::from(u32::from_le_bytes(count)));
+				skip_exact(&mut *io, padded_size - 4)?;
+				offset += padded_size;
+				continue;
+			}
+
 			if chunk_id == b"data" {
 				data_start = Some(offset);
 				size = Some(chunk_size);
@@ -129,24 +158,117 @@ impl RiffDemuxer {
 			return Err(Message::Container("invalid wav bits per sample"));
 		}
 
-		let bytes_per_sample = bits_per_sample.div_ceil(8);
-		let expected_block_align = u32::from(channels) * u32::from(bytes_per_sample);
-		if u32::from(block_align) != expected_block_align {
-			return Err(Message::Container("inconsistent wav block align"));
-		}
+		let channels =
+			u8::try_from(channels).map_err(|_| Message::Container("too many wav channels"))?;
+		let mut stream = Stream::audio(StreamId(0), sample_rate, channels, codec);
 
-		let expected_byte_rate = sample_rate * expected_block_align;
-		if byte_rate != expected_byte_rate {
-			return Err(Message::Container("inconsistent wav byte rate"));
-		}
+		let adpcm = match AdpcmFormat::from_codec_id(&stream.parameters.codec.id) {
+			Some(format) => {
+				if !format.supports_channels(channels) {
+					return Err(Message::Container("unsupported adpcm channel count"));
+				}
+				let capacity = format.capacity(usize::from(block_align), channels) as u64;
+				if capacity < 2 {
+					return Err(Message::Container("invalid wav block align"));
+				}
+				let per_block = match u64::from(samples_per_block) {
+					0 | 1 => capacity.min(u64::from(u16::MAX)),
+					declared => declared.min(capacity),
+				};
+				let layout = BlockLayout { block_align, samples_per_block: per_block as u16 };
+				layout.store(&mut stream, format);
 
-		let stream = Stream::audio(StreamId(0), sample_rate, channels as u8, codec);
+				let rest = (size % u64::from(block_align)) as usize;
+				let held = size / u64::from(block_align) * per_block
+					+ (format.capacity(rest, channels) as u64).min(per_block);
+				// `fact` trims the padding of the last block; ignore implausible values
+				let total = declared_samples
+					.filter(|n| *n <= held && *n > held.saturating_sub(per_block))
+					.unwrap_or(held);
+				Some(Blocks { format, channels, samples_per_block: per_block, total, next: 0 })
+			}
+			None => {
+				let expected_block_align = u32::from(channels) * u32::from(bits_per_sample.div_ceil(8));
+				if u32::from(block_align) != expected_block_align {
+					return Err(Message::Container("inconsistent wav block align"));
+				}
+				if u64::from(byte_rate) != u64::from(sample_rate) * u64::from(expected_block_align) {
+					return Err(Message::Container("inconsistent wav byte rate"));
+				}
+				None
+			}
+		};
 
 		let mut streams = StreamSet::default();
 		streams.add(stream);
 
-		Ok(Self { io, metadata, streams, data_start, size, remaining: size, byte_rate, block_align })
+		Ok(Self {
+			io,
+			metadata,
+			streams,
+			data_start,
+			size,
+			remaining: size,
+			byte_rate,
+			block_align,
+			adpcm,
+		})
 	}
+
+	/// ADPCM blocks decode as a unit, so each packet is exactly one of them.
+	fn read_block(&mut self) -> Result<Option<Packet>> {
+		let Some(blocks) = &mut self.adpcm else { return Ok(None) };
+		let mut data = vec![0u8; u64::from(self.block_align).min(self.remaining) as usize];
+		let mut filled = 0;
+		while filled < data.len() {
+			let n = self.io.read(&mut data[filled..])?;
+			if n == 0 {
+				break;
+			}
+			filled += n;
+		}
+		data.truncate(filled);
+		self.remaining -= filled as u64;
+
+		let held =
+			(blocks.format.capacity(filled, blocks.channels) as u64).min(blocks.samples_per_block);
+		let valid = held.min(blocks.total.saturating_sub(blocks.next));
+		if valid == 0 {
+			return Ok(None);
+		}
+		let base = self.streams.streams[0].time_base;
+		let pts = Some(Time::new(blocks.next, base));
+		blocks.next += held;
+
+		Ok(Some(Packet {
+			stream_id: StreamId(0),
+			data,
+			pts,
+			dts: pts,
+			duration: Some(Time::new(valid, base)),
+		}))
+	}
+}
+
+/// Checks the extra `fmt ` fields of an ADPCM file and returns its samples per block.
+fn parse_adpcm_extension(format: AdpcmFormat, fmt: &[u8]) -> Result<u16> {
+	let word = |at: usize| {
+		fmt
+			.get(at..at + 2)
+			.map(|b| u16::from_le_bytes([b[0], b[1]]))
+			.ok_or(Message::Container("invalid adpcm fmt chunk"))
+	};
+	if format == AdpcmFormat::Ms {
+		if usize::from(word(20)?) != MS_COEFFICIENTS.len() {
+			return Err(Message::Container("unsupported ms adpcm coefficients"));
+		}
+		for (i, (first, second)) in MS_COEFFICIENTS.iter().enumerate() {
+			if word(22 + 4 * i)? as i16 != *first || word(24 + 4 * i)? as i16 != *second {
+				return Err(Message::Container("unsupported ms adpcm coefficients"));
+			}
+		}
+	}
+	word(18)
 }
 
 fn parse_list_chunk(list: &[u8], metadata: &mut Metadata) {
@@ -204,6 +326,9 @@ impl Demuxer for RiffDemuxer {
 		if self.remaining == 0 {
 			return Ok(None);
 		}
+		if self.adpcm.is_some() {
+			return self.read_block();
+		}
 
 		let align = usize::from(self.block_align.max(1));
 		let mut size = 4096.min(self.remaining as usize);
@@ -243,6 +368,18 @@ impl Demuxer for RiffDemuxer {
 			return Err("invalid wav byte rate".into());
 		}
 
+		if let Some(blocks) = &mut self.adpcm {
+			// block granularity: land on the block that holds the requested sample
+			let rate = self.streams.streams[0].time_base.den;
+			let sample = (time * f64::from(rate)).floor() as u64;
+			let align = u64::from(self.block_align);
+			let block = (sample / blocks.samples_per_block).min(self.size / align);
+			self.io.seek(self.data_start + block * align)?;
+			self.remaining = self.size - block * align;
+			blocks.next = block * blocks.samples_per_block;
+			return Ok(());
+		}
+
 		let raw_offset = (time * self.byte_rate as f64).floor() as u64;
 		let align = u64::from(self.block_align.max(1));
 		let aligned_offset = (raw_offset / align) * align;
@@ -256,6 +393,9 @@ impl Demuxer for RiffDemuxer {
 		let stream = self.streams.get(StreamId(0)).unwrap();
 		let tb = stream.time_base;
 
+		if let Some(blocks) = &self.adpcm {
+			return Time::new(blocks.total, tb);
+		}
 		if self.block_align == 0 {
 			return Time::zero(tb);
 		}
@@ -312,6 +452,9 @@ fn resolve_codec_id(format_tag: u16, bits_per_sample: u16, fmt: &[u8]) -> Result
 		if format_tag == 0xFFFE { resolve_extensible_subformat(fmt)? } else { format_tag };
 
 	match resolved_tag {
+		2 | 0x11 if bits_per_sample != 4 => Err(Message::Container("unsupported wav adpcm bit depth")),
+		2 => Ok(CodecId::new("adpcm_ms")),
+		0x11 => Ok(CodecId::new("adpcm_ima_wav")),
 		1 => match bits_per_sample {
 			8 => Ok(CodecId::new("pcm_u8")),
 			16 => Ok(CodecId::new("pcm_s16le")),

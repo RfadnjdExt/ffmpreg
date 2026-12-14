@@ -9,7 +9,6 @@ use std::path::PathBuf;
 pub struct Output {
 	path: PathBuf,
 	io: Option<Box<dyn Io>>,
-	called: bool,
 	metadata: Metadata,
 	muxer: Option<Box<dyn Muxer>>,
 }
@@ -55,7 +54,7 @@ impl Output {
 
 	pub fn create(path: impl AsRef<std::path::Path>) -> Result<Self> {
 		let path = path.as_ref().to_path_buf();
-		Ok(Self { path, io: None, called: false, metadata: Metadata::default(), muxer: None })
+		Ok(Self { path, io: None, metadata: Metadata::default(), muxer: None })
 	}
 }
 
@@ -77,13 +76,12 @@ impl Muxer for Output {
 	}
 
 	fn write(&mut self, packet: Packet) -> Result<()> {
-		self.called = true;
 		self.muxer(None)?.write(packet)
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		// todo: make sense?
-		if !self.called {
+		// nothing to finish if no stream was ever added
+		if self.muxer.is_none() {
 			return Ok(());
 		}
 		self.muxer(None)?.finish()

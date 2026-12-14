@@ -1,4 +1,4 @@
-mod convert;
+pub(crate) mod convert;
 pub mod decoder;
 pub mod encoder;
 pub mod format;

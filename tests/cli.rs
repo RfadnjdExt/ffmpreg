@@ -645,3 +645,104 @@ fn show_cannot_be_combined_with_rate_or_channels() {
 		assert_eq!(result.status.code(), Some(2), "{option:?}");
 	}
 }
+
+/// A second of stereo 16-bit tone at 8 kHz.
+fn tone_wav(path: &Path) -> Vec<i16> {
+	let samples: Vec<i16> = (0..16_000)
+		.map(|i| (10_000.0 * f64::sin(f64::from(i / 2) * 0.2 + f64::from(i % 2))) as i16)
+		.collect();
+	let data = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+	write_wav(path, &Wav { tag: 1, channels: 2, rate: 8_000, bits: 16, data });
+	samples
+}
+
+/// The value of the `fact` chunk of a WAV file.
+fn fact(path: &Path) -> u32 {
+	let bytes = fs::read(path).unwrap();
+	let at = bytes.windows(4).position(|w| w == b"fact").expect("fact chunk") + 8;
+	u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn adpcm_round_trip_keeps_length_and_signal() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("orig.wav");
+	let samples = tone_wav(&original);
+
+	for (codec, tag) in [("adpcm_ima_wav", 0x11), ("adpcm_ms", 2)] {
+		let packed = dir.path().join(format!("{codec}.wav"));
+		let copy = dir.path().join(format!("{codec}_copy.wav"));
+		let back = dir.path().join(format!("{codec}_back.wav"));
+
+		let result = ffmpreg(&["-i", path(&original), "-o", path(&packed), "--codec", codec]);
+		assert!(result.status.success(), "{}", stderr(&result));
+		let encoded = read_wav(&packed);
+		assert_eq!((encoded.tag, encoded.bits, encoded.channels), (tag, 4, 2));
+		// 8000 samples need 8 blocks; the last one is padded, `fact` says by how much
+		assert_eq!(encoded.data.len(), 8 * 1024);
+		assert_eq!(fact(&packed), 8000);
+		let bytes = fs::read(&packed).unwrap();
+		assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, bytes.len() - 8);
+
+		assert!(ffmpreg(&["-i", path(&packed), "-o", path(&copy)]).status.success());
+		assert_eq!(fs::read(&copy).unwrap(), bytes);
+
+		let result = ffmpreg(&["-i", path(&packed), "-o", path(&back), "--codec", "pcm_s16le"]);
+		assert!(result.status.success(), "{}", stderr(&result));
+		let decoded: Vec<i16> =
+			read_wav(&back).data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+		assert_eq!(decoded.len(), samples.len(), "{codec}");
+		// skip the start, where IMA is still adapting its step size
+		let worst = samples[200..].iter().zip(&decoded[200..]).map(|(a, b)| a.abs_diff(*b)).max();
+		assert!(worst.unwrap() < 1000, "{codec}: worst error {worst:?}");
+	}
+}
+
+#[test]
+fn adpcm_works_with_transforms_and_resampling() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("orig.wav");
+	tone_wav(&original);
+	let packed = dir.path().join("ima.wav");
+	let out = dir.path().join("out.wav");
+	let result = ffmpreg(&["-i", path(&original), "-o", path(&packed), "--codec", "adpcm_ima_wav"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+
+	// without --codec the output stays ADPCM
+	let args = ["-i", path(&packed), "-o", path(&out), "--apply", "normalize"];
+	let result = ffmpreg(&args);
+	assert!(result.status.success(), "{}", stderr(&result));
+	assert_eq!((read_wav(&out).tag, fact(&out)), (0x11, 8000));
+
+	let args = ["-i", path(&packed), "-o", path(&out), "--rate", "16000", "--channels", "1"];
+	let result = ffmpreg(&args);
+	assert!(result.status.success(), "{}", stderr(&result));
+	let wav = read_wav(&out);
+	assert_eq!((wav.channels, wav.rate, fact(&out)), (1, 16_000, 16_000));
+}
+
+#[test]
+fn adpcm_rejects_more_than_two_channels() {
+	let dir = tempfile::tempdir().unwrap();
+	let out = dir.path().join("out.wav");
+	let args = ["-i", MONO, "-o", path(&out), "--channels", "6", "--codec", "adpcm_ms"];
+	let result = ffmpreg(&args);
+	assert!(stderr(&result).contains("at most 2 channels"), "{}", stderr(&result));
+	assert!(!out.exists());
+}
+
+#[test]
+fn empty_audio_still_gets_a_valid_header() {
+	let dir = tempfile::tempdir().unwrap();
+	let original = dir.path().join("empty.wav");
+	write_wav(&original, &s16_wav(&[]));
+	let out = dir.path().join("out.wav");
+
+	for codec in ["pcm_s16le", "adpcm_ima_wav"] {
+		let result = ffmpreg(&["-i", path(&original), "-o", path(&out), "--codec", codec]);
+		assert!(result.status.success(), "{}", stderr(&result));
+		let bytes = fs::read(&out).unwrap();
+		assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, bytes.len() - 8);
+		assert!(ffmpreg(&["-i", path(&out), "--show"]).status.success());
+	}
+}

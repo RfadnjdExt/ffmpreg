@@ -1,3 +1,5 @@
+use crate::Message;
+use crate::codecs::adpcm::{AdpcmFormat, BlockLayout, MS_COEFFICIENTS};
 use crate::core::{Metadata, Muxer, Packet, Stream, StreamKind};
 use crate::io::Io;
 use crate::message::Result;
@@ -8,11 +10,28 @@ pub struct RiffMuxer {
 	data_size_offset: u64,
 	written: u64,
 	streamed: bool,
+	fact: Option<Fact>,
+}
+
+/// The sample count ADPCM files carry in their `fact` chunk.
+struct Fact {
+	offset: u64,
+	samples: u64,
+	format: AdpcmFormat,
+	channels: u8,
+	samples_per_block: u16,
 }
 
 impl RiffMuxer {
 	pub fn new(io: Box<dyn Io>) -> Self {
-		Self { io, metadata: Metadata::default(), data_size_offset: 0, written: 0, streamed: false }
+		Self {
+			io,
+			metadata: Metadata::default(),
+			data_size_offset: 0,
+			written: 0,
+			streamed: false,
+			fact: None,
+		}
 	}
 
 	fn write_header(&mut self, stream: &Stream) -> Result<()> {
@@ -20,6 +39,9 @@ impl RiffMuxer {
 
 		let sample_rate = p.sample_rate.ok_or("missing sample_rate")?;
 		let channels = p.channels.ok_or("missing channels")?;
+		if let Some(format) = AdpcmFormat::from_codec_id(&p.codec.id) {
+			return self.write_adpcm_header(stream, format, sample_rate, channels);
+		}
 		let (format_tag, bits_per_sample) = wav_format_from_codec(&p.codec.id)?;
 		let bytes_per_sample = u32::from(bits_per_sample).div_ceil(8);
 		let byte_rate = sample_rate * u32::from(channels) * bytes_per_sample;
@@ -49,8 +71,84 @@ impl RiffMuxer {
 		Ok(())
 	}
 
+	fn write_adpcm_header(
+		&mut self,
+		stream: &Stream,
+		format: AdpcmFormat,
+		sample_rate: u32,
+		channels: u8,
+	) -> Result<()> {
+		if !format.supports_channels(channels) {
+			return Err(Message::Container("unsupported adpcm channel count"));
+		}
+		let layout = BlockLayout::for_stream(stream, format);
+		let byte_rate =
+			u64::from(sample_rate) * u64::from(layout.block_align) / u64::from(layout.samples_per_block);
+		let byte_rate =
+			u32::try_from(byte_rate).map_err(|_| Message::Container("sample rate is too high"))?;
+
+		let mut fmt = Vec::new();
+		let tag: u16 = match format {
+			AdpcmFormat::ImaWav => 0x11,
+			AdpcmFormat::Ms => 2,
+		};
+		fmt.extend_from_slice(&tag.to_le_bytes());
+		fmt.extend_from_slice(&u16::from(channels).to_le_bytes());
+		fmt.extend_from_slice(&sample_rate.to_le_bytes());
+		fmt.extend_from_slice(&byte_rate.to_le_bytes());
+		fmt.extend_from_slice(&layout.block_align.to_le_bytes());
+		fmt.extend_from_slice(&4u16.to_le_bytes());
+		let extra_len: u16 = match format {
+			AdpcmFormat::ImaWav => 2,
+			AdpcmFormat::Ms => 32,
+		};
+		fmt.extend_from_slice(&extra_len.to_le_bytes());
+		fmt.extend_from_slice(&layout.samples_per_block.to_le_bytes());
+		if format == AdpcmFormat::Ms {
+			fmt.extend_from_slice(&(MS_COEFFICIENTS.len() as u16).to_le_bytes());
+			for (first, second) in MS_COEFFICIENTS {
+				fmt.extend_from_slice(&first.to_le_bytes());
+				fmt.extend_from_slice(&second.to_le_bytes());
+			}
+		}
+
+		let info_chunk = build_info_chunk(&self.metadata);
+
+		self.io.write_all(b"RIFF")?;
+		self.io.write_all(&0u32.to_le_bytes())?;
+		self.io.write_all(b"WAVEfmt ")?;
+		self.io.write_all(&(fmt.len() as u32).to_le_bytes())?;
+		self.io.write_all(&fmt)?;
+		self.io.write_all(b"fact")?;
+		self.io.write_all(&4u32.to_le_bytes())?;
+		let fact_offset = self.io.size()?;
+		self.io.write_all(&0u32.to_le_bytes())?;
+		if let Some(chunk) = info_chunk {
+			self.io.write_all(&chunk)?;
+		}
+		self.io.write_all(b"data")?;
+		self.data_size_offset = self.io.size()?;
+		self.io.write_all(&0u32.to_le_bytes())?;
+		self.streamed = true;
+		self.fact = Some(Fact {
+			offset: fact_offset,
+			samples: 0,
+			format,
+			channels,
+			samples_per_block: layout.samples_per_block,
+		});
+
+		Ok(())
+	}
+
 	fn finalize(&mut self) -> Result<()> {
-		let file_size = 36 + self.written;
+		// everything after the RIFF size field, including any LIST or fact chunk
+		let file_size = self.data_size_offset + 4 + self.written - 8;
+
+		if let Some(fact) = &self.fact {
+			self.io.seek(fact.offset)?;
+			self.io.write_all(&(fact.samples as u32).to_le_bytes())?;
+		}
 
 		self.io.seek(4)?;
 		self.io.write_all(&(file_size as u32).to_le_bytes())?;
@@ -133,6 +231,13 @@ impl Muxer for RiffMuxer {
 	fn write(&mut self, packet: Packet) -> Result<()> {
 		self.io.write_all(&packet.data)?;
 		self.written += packet.data.len() as u64;
+		if let Some(fact) = &mut self.fact {
+			// the duration says how much of a block is audio rather than padding
+			fact.samples += packet.duration.map(|d| d.ticks()).unwrap_or_else(|| {
+				let held = fact.format.capacity(packet.data.len(), fact.channels);
+				held.min(usize::from(fact.samples_per_block)) as u64
+			});
+		}
 		Ok(())
 	}
 
