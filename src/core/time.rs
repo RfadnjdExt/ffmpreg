@@ -58,7 +58,9 @@ impl Time {
 		let ticks = self.ticks;
 		let base = self.base;
 
-		let total_ms = ticks * base.num as u64 * 1000 / base.den as u64;
+		// wide arithmetic: ticks and time base can come from an untrusted file
+		let total_ms = u128::from(ticks) * u128::from(base.num) * 1000 / u128::from(base.den.max(1));
+		let total_ms = u64::try_from(total_ms).unwrap_or(u64::MAX);
 
 		let total_seconds = total_ms / 1000;
 		let ms = total_ms % 1000;

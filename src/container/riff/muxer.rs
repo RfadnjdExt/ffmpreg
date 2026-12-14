@@ -1,4 +1,4 @@
-use crate::core::{Metadata, Muxer, Packet, Stream};
+use crate::core::{Metadata, Muxer, Packet, Stream, StreamKind};
 use crate::io::Io;
 use crate::message::Result;
 
@@ -122,6 +122,9 @@ impl Muxer for RiffMuxer {
 	fn add(&mut self, stream: &Stream) -> Result<usize> {
 		if self.streamed {
 			return Err("wav supports only one stream".into());
+		}
+		if stream.kind != StreamKind::Audio {
+			return Err("wav only supports audio streams".into());
 		}
 		self.write_header(stream)?;
 		Ok(0)

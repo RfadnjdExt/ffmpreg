@@ -20,7 +20,7 @@ pub fn audio_state(params: &Parameters) -> State {
 
 pub fn video_state(params: &Parameters) -> State {
 	let codec_state = CodecState { extradata: Vec::new(), pts: None, dts: None, last_pts: None };
-	let pixel = Pixel { depth: 8, format: video::PixelFormat::YUV420 };
+	let pixel = pixel_of(params.pixel_format.as_deref().unwrap_or("yuv420p"));
 	State::Video(VideoState {
 		width: params.width.unwrap_or(0),
 		height: params.height.unwrap_or(0),
@@ -29,6 +29,20 @@ pub fn video_state(params: &Parameters) -> State {
 		has_keyframe: false,
 		codec_state,
 	})
+}
+
+/// Layouts `PixelFormat` cannot express (gray, 4:1:1) are reported as 4:2:0.
+fn pixel_of(name: &str) -> Pixel {
+	let format = if name.contains("422") {
+		video::PixelFormat::YUV422
+	} else if name.contains("444") {
+		video::PixelFormat::YUV444
+	} else {
+		video::PixelFormat::YUV420
+	};
+	let depth =
+		[9, 10, 12, 14, 16].into_iter().find(|d| name.ends_with(&format!("{d}le"))).unwrap_or(8);
+	Pixel { depth, format }
 }
 
 pub fn default_codec_id(kind: StreamKind) -> CodecId {

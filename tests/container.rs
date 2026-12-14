@@ -6,3 +6,9 @@ mod fixture_test;
 
 #[path = "container/riff/muxer_test.rs"]
 mod muxer_test;
+
+#[path = "container/y4m/demuxer_test.rs"]
+mod y4m_demuxer_test;
+
+#[path = "container/y4m/muxer_test.rs"]
+mod y4m_muxer_test;

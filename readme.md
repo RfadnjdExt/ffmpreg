@@ -237,24 +237,31 @@ Codecs:
 - **ADPCM**: adaptive differential audio compression (not implemented yet).
 - **Raw video**: passes through YUV frame data unchanged.
 
-Video processing follows the same pipeline as audio:
+Video follows the same pipeline as audio. Y4M files can be inspected and
+copied:
 
-```rust
-use ffmpreg::container::{Y4mReader, Y4mWriter};
-use ffmpreg::codecs::{RawVideoDecoder, RawVideoEncoder};
-
-let input = File::open("input.y4m")?;
-let mut reader = Y4mReader::new(input)?;
-let output = File::create("output.y4m")?;
-let mut writer = Y4mWriter::new(output, reader.format().clone())?;
+```bash
+ffmpreg -i input.y4m --show
+ffmpreg -i input.y4m -o output.y4m
 ```
 
-Format metadata is accessible via the reader:
+4:2:0, 4:2:2, 4:4:4 (with or without alpha), 4:1:1 and grayscale are supported,
+including 9 to 16 bit variants. Mixed-interlace (`Im`) files are rejected, and
+the audio options (`--apply`, `--codec`, `--rate`, `--channels`) do not apply
+to video.
+
+From Rust, the stream description carries the picture format:
 
 ```rust
-let format = reader.format();
-println!("Resolution: {}x{}", format.width, format.height);
-println!("Frame rate: {}/{}", format.framerate_num, format.framerate_den);
+use ffmpreg::core::Demuxer;
+use ffmpreg::io::Input;
+
+let demuxer = Input::open("input.y4m")?;
+for stream in demuxer.streams().iter() {
+    let p = &stream.parameters;
+    println!("{:?}x{:?} {:?}", p.width, p.height, p.pixel_format);
+    println!("Frame rate: {}/{}", stream.time_base.den, stream.time_base.num);
+}
 ```
 
 ## CLI Reference

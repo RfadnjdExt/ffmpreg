@@ -193,12 +193,99 @@ fn failure_leaves_no_partial_output() {
 #[test]
 fn unsupported_container_is_an_error_not_a_panic() {
 	let dir = tempfile::tempdir().unwrap();
-	let y4m = dir.path().join("in.y4m");
-	fs::write(&y4m, b"YUV4MPEG2 W2 H2 F30:1\n").unwrap();
+	let input = dir.path().join("in.mp4");
+	fs::write(&input, b"\0\0\0\x18ftypmp42").unwrap();
 
-	let result = ffmpreg(&["-i", path(&y4m), "--show"]);
+	let result = ffmpreg(&["-i", path(&input), "--show"]);
 	assert_eq!(result.status.code(), Some(1), "{}", stderr(&result));
-	assert!(stderr(&result).contains("not implemented"), "{}", stderr(&result));
+	assert!(stderr(&result).contains("unsupported container"), "{}", stderr(&result));
+}
+
+/// 4x2 4:2:0 video (12 bytes per frame) at 30 fps.
+fn small_video(frames: u8) -> Vec<u8> {
+	let mut data = b"YUV4MPEG2 W4 H2 F30:1 Ip A1:1 C420mpeg2 XYSCSS=420MPEG2\n".to_vec();
+	for frame in 0..frames {
+		data.extend_from_slice(b"FRAME\n");
+		data.extend_from_slice(&[frame; 12]);
+	}
+	data
+}
+
+#[test]
+fn y4m_copy_is_byte_identical() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("in.y4m");
+	let out = dir.path().join("out.y4m");
+
+	// a video without any frame still gets its header
+	for frames in [3, 0] {
+		fs::write(&input, small_video(frames)).unwrap();
+		let result = ffmpreg(&["-i", path(&input), "-o", path(&out)]);
+		assert!(result.status.success(), "{}", stderr(&result));
+		assert_eq!(fs::read(&out).unwrap(), small_video(frames));
+	}
+}
+
+#[test]
+fn y4m_show_lists_the_stream_and_every_frame() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("in.y4m");
+	fs::write(&input, small_video(3)).unwrap();
+
+	let result = ffmpreg(&["-i", path(&input), "--show"]);
+	assert!(result.status.success(), "{}", stderr(&result));
+	let text = stdout(&result);
+	assert!(text.contains("Stream 0: video, rawvideo, yuv420p, 4x2, 30 fps"), "{text}");
+	assert!(text.contains("Frame 2: pts=2, width=4, height=2"), "{text}");
+
+	let result = ffmpreg(&["-i", path(&input), "--show", "--json"]);
+	let document: serde_json::Value = serde_json::from_str(&stdout(&result)).unwrap();
+	assert_eq!(document["streams"][0]["pixel_format"], "yuv420p");
+	assert_eq!(document["streams"][0]["frame_rate"], "30/1");
+	assert_eq!(document["frames"].as_array().unwrap().len(), 3);
+	assert!((document["duration_seconds"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+}
+
+#[test]
+fn video_rejects_audio_options_and_audio_containers() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("in.y4m");
+	fs::write(&input, small_video(1)).unwrap();
+	let out = dir.path().join("out.y4m");
+	let wav = dir.path().join("out.wav");
+
+	for (args, expected) in [
+		(vec!["-o", path(&out), "--apply", "gain=2"], "only apply to audio"),
+		(vec!["-o", path(&out), "--rate", "8000"], "only apply to audio"),
+		(vec!["-o", path(&out), "--channels", "1"], "only apply to audio"),
+		(vec!["-o", path(&out), "--codec", "pcm_s16le"], "only apply to audio"),
+		(vec!["-o", path(&wav)], "only supports audio"),
+	] {
+		let mut command = vec!["-i", path(&input)];
+		command.extend(args.iter());
+		let result = ffmpreg(&command);
+		assert!(!result.status.success(), "{args:?}");
+		assert!(stderr(&result).contains(expected), "{args:?}: {}", stderr(&result));
+	}
+
+	let result = ffmpreg(&["-i", MONO, "-o", path(&out)]);
+	assert!(stderr(&result).contains("only supports video"), "{}", stderr(&result));
+
+	// nothing but the input is left
+	assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn truncated_video_fails_without_leaving_output() {
+	let dir = tempfile::tempdir().unwrap();
+	let input = dir.path().join("in.y4m");
+	let mut data = small_video(2);
+	data.pop();
+	fs::write(&input, data).unwrap();
+
+	let result = ffmpreg(&["-i", path(&input), "-o", path(&dir.path().join("out.y4m"))]);
+	assert!(stderr(&result).contains("truncated"), "{}", stderr(&result));
+	assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]

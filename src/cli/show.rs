@@ -1,5 +1,5 @@
 use ffmpreg::codecs::pcm::PcmFormat;
-use ffmpreg::core::{Demuxer, Frame, Resolver, Stream};
+use ffmpreg::core::{Demuxer, Frame, Resolver, Stream, StreamKind};
 use ffmpreg::io::Input;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -156,10 +156,26 @@ fn describe_stream(stream: &Stream) -> String {
 	if let Some(channels) = p.channels {
 		parts.push(format!("{channels} ch"));
 	}
+	if let Some(pixel_format) = &p.pixel_format {
+		parts.push(pixel_format.clone());
+	}
 	if let (Some(w), Some(h)) = (p.width, p.height) {
 		parts.push(format!("{w}x{h}"));
 	}
+	if let Some((num, den)) = frame_rate(stream) {
+		let fps = format!("{:.3}", f64::from(num) / f64::from(den));
+		parts.push(format!("{} fps", fps.trim_end_matches('0').trim_end_matches('.')));
+	}
 	parts.join(", ")
+}
+
+/// Frames per second of a video stream, if the file states it.
+fn frame_rate(stream: &Stream) -> Option<(u32, u32)> {
+	// y4m records an unstated rate here; the time base then only holds a guess
+	if stream.kind != StreamKind::Video || stream.metadata.raw.contains_key("y4m:framerate") {
+		return None;
+	}
+	Some((stream.time_base.den, stream.time_base.num))
 }
 
 fn print_frame(info: &FrameInfo, multiple_streams: bool) {
@@ -197,6 +213,8 @@ fn print_json(input: &str, demuxer: &Input, streams: &[Stream], frames: &[FrameI
 				"channels": s.parameters.channels,
 				"width": s.parameters.width,
 				"height": s.parameters.height,
+				"pixel_format": s.parameters.pixel_format,
+				"frame_rate": frame_rate(s).map(|(num, den)| format!("{num}/{den}")),
 			})
 		})
 		.collect();
