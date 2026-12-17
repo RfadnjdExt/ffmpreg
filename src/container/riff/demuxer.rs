@@ -1,8 +1,13 @@
 use crate::Message;
 use crate::codecs::adpcm::{AdpcmFormat, BlockLayout, MS_COEFFICIENTS};
-use crate::core::{CodecId, Demuxer, Metadata, Packet, Stream, StreamId, StreamSet, Time};
+use crate::core::{
+	CodecId, Demuxer, Metadata, Packet, Stream, StreamId, StreamSet, Time, TimeBase,
+};
 use crate::io::Io;
 use crate::message::Result;
+
+/// Largest `LIST` chunk whose tags are read.
+const MAX_LIST_SIZE: u64 = 1024 * 1024;
 
 pub struct RiffDemuxer {
 	io: Box<dyn Io>,
@@ -56,7 +61,7 @@ impl RiffDemuxer {
 			offset += 8;
 
 			let chunk_id = &chunk_header[0..4];
-			let chunk_size = u32::from_le_bytes(chunk_header[4..8].try_into().unwrap()) as u64;
+			let chunk_size = u64::from(le32(&chunk_header, 4)?);
 			let padded_size = chunk_size + (chunk_size & 1);
 
 			if chunk_id == b"fmt " {
@@ -69,12 +74,12 @@ impl RiffDemuxer {
 				read_exact(&mut *io, &mut fmt)?;
 				offset += chunk_size;
 
-				let format_tag = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
-				let fmt_channels = u16::from_le_bytes(fmt[2..4].try_into().unwrap());
-				let fmt_sample_rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
-				let fmt_byte_rate = u32::from_le_bytes(fmt[8..12].try_into().unwrap());
-				let fmt_block_align = u16::from_le_bytes(fmt[12..14].try_into().unwrap());
-				let fmt_bits_per_sample = u16::from_le_bytes(fmt[14..16].try_into().unwrap());
+				let format_tag = le16(&fmt, 0)?;
+				let fmt_channels = le16(&fmt, 2)?;
+				let fmt_sample_rate = le32(&fmt, 4)?;
+				let fmt_byte_rate = le32(&fmt, 8)?;
+				let fmt_block_align = le16(&fmt, 12)?;
+				let fmt_bits_per_sample = le16(&fmt, 14)?;
 
 				let resolved_codec = resolve_codec_id(format_tag, fmt_bits_per_sample, &fmt)?;
 
@@ -109,7 +114,8 @@ impl RiffDemuxer {
 				continue;
 			}
 
-			if chunk_id == b"LIST" {
+			// tags are small; anything bigger is skipped like an unknown chunk
+			if chunk_id == b"LIST" && chunk_size <= MAX_LIST_SIZE {
 				let mut list = vec![0u8; chunk_size as usize];
 				read_exact(&mut *io, &mut list)?;
 				offset += chunk_size;
@@ -279,7 +285,8 @@ fn parse_list_chunk(list: &[u8], metadata: &mut Metadata) {
 	let mut offset = 4usize;
 	while offset + 8 <= list.len() {
 		let id = &list[offset..offset + 4];
-		let size = u32::from_le_bytes(list[offset + 4..offset + 8].try_into().unwrap()) as usize;
+		let Ok(size) = le32(list, offset + 4) else { break };
+		let size = size as usize;
 		offset += 8;
 
 		if offset + size > list.len() {
@@ -390,7 +397,9 @@ impl Demuxer for RiffDemuxer {
 		Ok(())
 	}
 	fn duration(&self) -> Time {
-		let stream = self.streams.get(StreamId(0)).unwrap();
+		let Some(stream) = self.streams.get(StreamId(0)) else {
+			return Time::new(0, TimeBase::new(1, 1));
+		};
 		let tb = stream.time_base;
 
 		if let Some(blocks) = &self.adpcm {
@@ -474,15 +483,27 @@ fn resolve_codec_id(format_tag: u16, bits_per_sample: u16, fmt: &[u8]) -> Result
 	}
 }
 
+/// Little-endian integers from a byte slice, as errors instead of panics when
+/// the slice is too short.
+fn le16(bytes: &[u8], at: usize) -> Result<u16> {
+	let field = bytes.get(at..at + 2).ok_or(Message::Container("truncated wav chunk"))?;
+	Ok(u16::from_le_bytes([field[0], field[1]]))
+}
+
+fn le32(bytes: &[u8], at: usize) -> Result<u32> {
+	let field = bytes.get(at..at + 4).ok_or(Message::Container("truncated wav chunk"))?;
+	Ok(u32::from_le_bytes([field[0], field[1], field[2], field[3]]))
+}
+
 fn resolve_extensible_subformat(fmt: &[u8]) -> Result<u16> {
 	if fmt.len() < 40 {
 		return Err(Message::Container("invalid wav extensible chunk"));
 	}
 
-	let cb_size = u16::from_le_bytes(fmt[16..18].try_into().unwrap());
+	let cb_size = le16(fmt, 16)?;
 	if cb_size < 22 {
 		return Err(Message::Container("invalid wav extensible size"));
 	}
 
-	Ok(u16::from_le_bytes(fmt[24..26].try_into().unwrap()))
+	le16(fmt, 24)
 }

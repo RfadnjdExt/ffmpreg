@@ -6,3 +6,6 @@ mod io_test;
 
 #[path = "io/source_test.rs"]
 mod source_test;
+
+#[path = "io/http_server_test.rs"]
+mod http_server_test;

@@ -44,7 +44,9 @@ impl RiffMuxer {
 		}
 		let (format_tag, bits_per_sample) = wav_format_from_codec(&p.codec.id)?;
 		let bytes_per_sample = u32::from(bits_per_sample).div_ceil(8);
-		let byte_rate = sample_rate * u32::from(channels) * bytes_per_sample;
+		let byte_rate = u64::from(sample_rate) * u64::from(channels) * u64::from(bytes_per_sample);
+		let byte_rate =
+			u32::try_from(byte_rate).map_err(|_| Message::Container("sample rate is too high"))?;
 		let block_align = u16::from(channels) * bits_per_sample.div_ceil(8);
 
 		let info_chunk = build_info_chunk(&self.metadata);
@@ -229,6 +231,11 @@ impl Muxer for RiffMuxer {
 	}
 
 	fn write(&mut self, packet: Packet) -> Result<()> {
+		// every size in the header is 32-bit; the margin covers the header itself
+		let header = self.data_size_offset + 4;
+		if header + self.written + packet.data.len() as u64 > u64::from(u32::MAX) {
+			return Err(Message::Container("output is too large for wav (4 GiB limit)"));
+		}
 		self.io.write_all(&packet.data)?;
 		self.written += packet.data.len() as u64;
 		if let Some(fact) = &mut self.fact {

@@ -268,7 +268,12 @@ for stream in demuxer.streams().iter() {
 
 ## CLI Reference
 
-- `-i`: input file, URL or glob pattern (several values allowed).
+- `-i`: input file, URL or glob pattern (several values allowed). URLs are
+  streamed, not downloaded first: memory use stays flat on large files, seeking
+  uses HTTP `Range` requests, and a dropped connection is resumed from where it
+  stopped. Servers without `Range` support still work (reads restart from the
+  beginning when a seek goes backwards). If the remote file changes while it is
+  being read, the run stops with an error.
 - `-o`: output file or directory.
 - `--show`: inspection mode, prints stream and frame metadata.
 - `--json`: with `--show`, print JSON.
@@ -292,6 +297,16 @@ Transforms available to `--apply`:
 Transforms work on every PCM and ADPCM format above and keep the stream's codec. Channel
 and rate conversion run before them, so gain and normalize act on the signal
 that is written.
+
+## Testing
+
+`cargo test` also runs a deterministic fuzz test that feeds damaged copies of
+every supported container and codec through the whole pipeline and fails on any
+panic or oversized allocation. For a longer run:
+
+```sh
+FFMPREG_FUZZ_ITERATIONS=200000 cargo test --release --test fuzz
+```
 
 ## Sponsoring
 

@@ -32,9 +32,10 @@ impl Output {
 		let extension = self.extension();
 		let hint = Hint { extension, ..Default::default() };
 		// todo: take io?
-		let muxer = container::select_muxer(hint, self.io.take().unwrap())?;
+		let io = self.io.take().ok_or(Message::Other("output is not open"))?;
+		let mut muxer = container::select_muxer(hint, io)?;
+		muxer.set_metadata(self.metadata.clone())?;
 		self.muxer = Some(muxer);
-		self.muxer.as_deref_mut().unwrap().set_metadata(self.metadata.clone())?;
 		Ok(())
 	}
 
